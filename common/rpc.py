@@ -6,7 +6,11 @@ from typing import Any, Optional
 
 import httpx
 
-from common.constants import RPC_SHELLY_LIST_METHODS_PATH, SHELLY_AUTH_USER
+from common.constants import (
+    RPC_SHELLY_LIST_METHODS_PATH,
+    RPC_SHELLY_LIST_TIMEZONES_PATH,
+    SHELLY_AUTH_USER,
+)
 from common.output import vlog
 
 
@@ -314,3 +318,66 @@ def has_rpc_method(methods: Iterable[str], method_name: str) -> bool:
     """Case-insensitive check against Shelly.ListMethods (e.g. 'Wifi.GetConfig' vs 'WiFi.GetConfig')."""
     target = method_name.lower()
     return any(m.lower() == target for m in methods)
+
+
+async def fetch_supported_timezones(
+    client: httpx.AsyncClient,
+    ip: str,
+    password: str | None,
+    *,
+    verbose: bool = False,
+    use_nonce_reuse_optimization: bool = False,
+    auth_manager: DigestAuthManager | None = None,
+) -> tuple[list[str] | None, bool, str]:
+    """Fetch the full paginated timezone list via Shelly.ListTimezones."""
+    timezones: list[str] = []
+    seen: set[str] = set()
+    offset = 0
+    pages = 0
+    max_pages = 50
+    auth_required_seen = False
+
+    while pages < max_pages:
+        pages += 1
+        url = (
+            f"http://{ip}{RPC_SHELLY_LIST_TIMEZONES_PATH}"
+            if offset == 0
+            else f"http://{ip}{RPC_SHELLY_LIST_TIMEZONES_PATH}?offset={offset}"
+        )
+        res = await get_json_with_digest_retry(
+            client,
+            url,
+            password,
+            verbose=verbose,
+            log_request=(pages == 1),
+            device_id=ip,
+            use_nonce_reuse_optimization=use_nonce_reuse_optimization,
+            auth_manager=auth_manager,
+        )
+        auth_required_seen = auth_required_seen or res.auth_required
+        if res.error:
+            return None, auth_required_seen, f"Shelly.ListTimezones: {res.error}"
+
+        if not isinstance(res.payload, dict) or not isinstance(res.payload.get("timezones"), list):
+            return None, auth_required_seen, "Shelly.ListTimezones: unexpected JSON response"
+
+        raw_chunk = res.payload["timezones"]
+        chunk = [item for item in raw_chunk if isinstance(item, str)]
+        for tz_name in chunk:
+            if tz_name not in seen:
+                seen.add(tz_name)
+                timezones.append(tz_name)
+
+        resp_offset = res.payload.get("offset")
+        base_offset = resp_offset if isinstance(resp_offset, int) and resp_offset >= offset else offset
+        next_offset = base_offset + len(raw_chunk)
+        total = res.payload.get("total")
+
+        if not raw_chunk or next_offset <= offset:
+            break
+        if isinstance(total, int) and next_offset >= total:
+            break
+        offset = next_offset
+
+    vlog(verbose, f"Fetched {len(timezones)} supported timezone(s) across {pages} page(s) from {ip}")
+    return timezones, auth_required_seen, ""

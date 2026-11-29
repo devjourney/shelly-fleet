@@ -27,7 +27,7 @@ pip install -r requirements.txt
 - `disable-matter.py` — disable Matter protocol using `Matter.GetConfig` and `Matter.SetConfig` for a device CSV or single device
 - `modbus-report.py` — check Modbus support via `Shelly.ListMethods` and collect Modbus-TCP config/status from `Modbus.GetConfig` and `Modbus.GetStatus` for a device CSV or single device
 - `disable-modbus.py` — check Modbus support via `Shelly.ListMethods` and disable Modbus-TCP using `Modbus.GetConfig`, `Modbus.SetConfig`, and `Shelly.Reboot` when required for a device CSV or single device
-- `update-time-settings.py` — audit or standardize timezone, coordinates, and SNTP server using `Sys.GetConfig` and `Sys.SetConfig` for a device CSV or single device
+- `update-time-settings.py` — audit or standardize timezone (validated via `Shelly.ListTimezones`), coordinates, and SNTP server using `Sys.GetConfig` and `Sys.SetConfig` for a device CSV or single device
 - `backup-device.py` — create, reboot to generate, and download a configuration backup archive from a single device using `Sys.CreateBackup`, `Shelly.Reboot`, and `Sys.DownloadBackup`
 - `restore-device.py` — validate compatibility and encryption key requirements, upload a backup archive, and restore it to a single device using `Sys.UploadBackup` and `Sys.RestoreBackup`
 
@@ -569,9 +569,13 @@ python3 disable-modbus.py "East Spigot" --verbose
 
 Audits or standardizes time settings on a device CSV or single device using:
 
-1. `http://<ip>/rpc/Sys.GetConfig` to read current `location` (`tz`, `lat`, `lon`) and `sntp.server`
-2. `http://<ip>/rpc/Sys.SetConfig` (only when at least one requested setting differs from the current device configuration)
-3. `http://<ip>/rpc/Sys.GetConfig` again to verify the updated values
+1. `http://<ip>/rpc/Shelly.ListMethods` to verify `Sys.GetConfig` / `Sys.SetConfig` / `Shelly.ListTimezones` support
+2. `http://<ip>/rpc/Sys.GetConfig` to read current `location` (`tz`, `lat`, `lon`) and `sntp.server`
+3. `http://<ip>/rpc/Shelly.ListTimezones` (paginated, cached per `(model, firmware)` across fleet runs) to validate `--tz` before writing changes—or in audit mode, to flag any unrecognized `tz` currently stored on a device—suggesting close matches on typos
+4. `http://<ip>/rpc/Sys.SetConfig` (only when `--tz` is valid and at least one requested setting differs from the current device configuration)
+5. `http://<ip>/rpc/Sys.GetConfig` again to verify the updated values
+
+Use `--list-timezones` to print all timezone names supported by a device's firmware and exit.
 
 Note: Browser-side web UI preferences (12/24-hour time format, date format, and "use local browser time") are not exposed by the Shelly `Sys` RPC API and cannot be set via this script.
 
@@ -594,6 +598,12 @@ Audit current time settings without making changes:
 ```bash
 python3 update-time-settings.py devices.csv > time-report.csv
 python3 update-time-settings.py Kettle
+```
+
+List supported timezone names from a device:
+
+```bash
+python3 update-time-settings.py Kettle --list-timezones
 ```
 
 Standardize timezone, coordinates, and SNTP server (using `SHELLY_PWD` or `--password`):
@@ -620,10 +630,11 @@ python3 update-time-settings.py "Desk Accessories" \
   - `target` (input CSV file, IP address, or device name/hostname)
 - optional:
   - `--password` (falls back to `SHELLY_PWD` if omitted)
-  - `--tz` (IANA timezone name, e.g. `America/New_York`)
-  - `--lat` (location latitude in degrees)
-  - `--lon` (location longitude in degrees)
+  - `--tz` (IANA timezone name validated via `Shelly.ListTimezones`, e.g. `America/New_York`)
+  - `--lat` (location latitude in degrees, `-90` to `90`)
+  - `--lon` (location longitude in degrees, `-180` to `180`)
   - `--sntp-server` (SNTP/NTP server hostname or IP; empty string `""` to disable)
+  - `--list-timezones` (print supported timezones from `Shelly.ListTimezones` to stdout and exit)
   - `--timeout` (default `4.0`)
   - `--connect-timeout` (default: `--timeout`)
   - `--read-timeout` (default: `--timeout`)

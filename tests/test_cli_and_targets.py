@@ -413,7 +413,7 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["tz_before"], "America/New_York")
         self.assertEqual(rows[0]["sntp_server_after"], "time.cloudflare.com")
-        self.assertIn("Checked 1 device(s): 1 ok, 0 error(s)", stderr)
+        self.assertIn("Checked 1 device(s): 1 ok, 0 unsupported, 0 error(s)", stderr)
 
     def test_scan_subnet_parse_args_modes(self) -> None:
         scan = load_script_module("scan-subnet.py")
@@ -1035,6 +1035,92 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s_rows[0]["version"], "2.2.0")
             self.assertEqual(s_rows[0]["name"], "Kevin's Bedside Lamp")
             self.assertEqual(s_rows[0]["auth_enabled"], "True")
+
+    async def test_update_time_settings_list_timezones_pagination_caching_and_validation(self) -> None:
+        calls = {"list_tz": 0, "set_config": 0}
+        tz_page_1 = ["Africa/Abidjan", "America/Chicago", "America/Denver"]
+        tz_page_2 = ["America/Los_Angeles", "America/New_York", "UTC"]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/shelly":
+                return httpx.Response(
+                    200,
+                    json={
+                        "name": "Kettle",
+                        "id": "shelly1pmg4-7c2c6778b920",
+                        "model": "S4SW-001P16EU",
+                        "gen": 4,
+                        "ver": "2.2.0",
+                        "app": "S1PMG4",
+                        "auth_en": False,
+                    },
+                )
+            if path == "/rpc/Shelly.ListMethods":
+                return httpx.Response(
+                    200,
+                    json={
+                        "methods": [
+                            "Shelly.ListMethods",
+                            "Shelly.ListTimezones",
+                            "Sys.GetConfig",
+                            "Sys.SetConfig",
+                        ]
+                    },
+                )
+            if path == "/rpc/Shelly.ListTimezones":
+                calls["list_tz"] += 1
+                offset = int(request.url.params.get("offset", "0"))
+                if offset == 0:
+                    return httpx.Response(200, json={"timezones": tz_page_1, "offset": 0, "total": 6})
+                return httpx.Response(200, json={"timezones": tz_page_2, "offset": 3, "total": 6})
+            if path == "/rpc/Sys.GetConfig":
+                return httpx.Response(
+                    200,
+                    json={
+                        "location": {"tz": "UTC", "lat": 40.7128, "lon": -74.006},
+                        "sntp": {"server": "time.cloudflare.com"},
+                    },
+                )
+            if path == "/rpc/Sys.SetConfig":
+                calls["set_config"] += 1
+                return httpx.Response(200, json={"restart_required": False})
+            return httpx.Response(500, text="unexpected mock request")
+
+        transport = httpx.MockTransport(handler)
+
+        # 1) --list-timezones fetches both pages and prints all 6 timezones
+        lt_out, lt_err = await self._run_script_main(
+            "update-time-settings.py",
+            ["192.168.50.63", "--list-timezones"],
+            transport,
+        )
+        self.assertEqual(lt_out.strip().splitlines(), tz_page_1 + tz_page_2)
+        self.assertIn("Listed 6 supported timezone(s) from 192.168.50.63 (Kettle)", lt_err)
+
+        # 2) Invalid --tz across a 2-device CSV of identical model/fw fetches ListTimezones once (2 pages),
+        #    suggests 'America/New_York', and NEVER calls Sys.SetConfig!
+        calls["list_tz"] = 0
+        calls["set_config"] = 0
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            csv_file.write_text(
+                "ip,model_or_type,version,name\n"
+                "192.168.50.63,S4SW-001P16EU,2.2.0,Kettle\n"
+                "192.168.50.164,S4SW-001P16EU,2.2.0,Kitchen North LEDs\n",
+                encoding="utf-8",
+            )
+            bad_out, bad_err = await self._run_script_main(
+                "update-time-settings.py",
+                [str(csv_file), "--tz", "America/New_Yrok"],
+                transport,
+            )
+        bad_rows = list(csv.DictReader(io.StringIO(bad_out)))
+        self.assertEqual(calls["set_config"], 0)
+        self.assertEqual(calls["list_tz"], 2)  # 2 pages total, shared across both devices via cache
+        self.assertEqual(bad_rows[0]["set_called"], "False")
+        self.assertIn("did you mean: America/New_York?", bad_rows[0]["error"])
+        self.assertIn("Checked 2 device(s): 0 updated, 0 unchanged, 0 unsupported, 2 error(s)", bad_err)
 
 
 if __name__ == "__main__":

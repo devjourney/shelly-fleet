@@ -16,6 +16,7 @@ DEFAULT_SCAN_CONCURRENCY = 64
 
 SHELLY_DISCOVERY_PATH = "/shelly"
 RPC_SHELLY_LIST_METHODS_PATH = "/rpc/Shelly.ListMethods"
+RPC_SHELLY_LIST_TIMEZONES_PATH = "/rpc/Shelly.ListTimezones"
 RPC_GET_STATUS_PATH = "/rpc/Shelly.GetStatus"
 RPC_CHECK_UPDATE_STABLE_PATH = "/rpc/Shelly.CheckForUpdate?stage=stable"
 RPC_UPDATE_STABLE_PATH = "/rpc/Shelly.Update?stage=stable"
