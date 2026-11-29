@@ -436,6 +436,7 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "wifi-report.py",
             "cloud-report.py",
             "disable-cloud.py",
+            "matter-report.py",
             "disable-matter.py",
             "update-time-settings.py",
         ):
@@ -693,6 +694,67 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             stderr,
         )
         self.assertNotIn("Encountered errors", stderr)
+
+    async def test_matter_report_and_status_enabled_only(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            path = request.url.path
+            if host == "192.168.50.34":
+                if path == "/rpc/Matter.GetConfig":
+                    return httpx.Response(200, json={"enable": True})
+                if path == "/rpc/Matter.GetStatus":
+                    return httpx.Response(200, json={"commissionable": True, "num_fabrics": 1})
+            if host == "192.168.50.63":
+                if path == "/rpc/Matter.GetConfig":
+                    return httpx.Response(200, json={"enable": False})
+                if path == "/rpc/Matter.GetStatus":
+                    return httpx.Response(200, json={"commissionable": False, "num_fabrics": 0})
+            if host == "192.168.50.183":
+                if path == "/rpc/Matter.GetConfig":
+                    return httpx.Response(404, text="No handler for Matter.GetConfig")
+            return httpx.Response(500, text="unexpected mock request")
+
+        transport = httpx.MockTransport(handler)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            csv_file.write_text(
+                "ip,name,version\n"
+                "192.168.50.34,Desk Accessories,2.2.0\n"
+                "192.168.50.63,Kettle,2.2.0\n"
+                "192.168.50.183,Living Room Table Lamps,1.7.5\n",
+                encoding="utf-8",
+            )
+
+            # Full report
+            stdout_all, stderr_all = await self._run_script_main(
+                "matter-report.py",
+                [str(csv_file)],
+                transport,
+            )
+            all_rows = list(csv.DictReader(io.StringIO(stdout_all)))
+            self.assertEqual(len(all_rows), 3)
+            self.assertEqual(all_rows[0]["matter.enable"], "True")
+            self.assertEqual(all_rows[0]["matter.commissionable"], "True")
+            self.assertEqual(all_rows[0]["matter.num_fabrics"], "1")
+            self.assertEqual(all_rows[1]["matter.enable"], "False")
+            self.assertEqual(all_rows[2]["error"], "Matter not supported")
+            self.assertIn(
+                "Checked 3 device(s): 2 ok (1 matter enabled, 1 commissionable), 1 unsupported, 0 error(s)",
+                stderr_all,
+            )
+
+            # Filtered with --status-enabled-only
+            stdout_en, stderr_en = await self._run_script_main(
+                "matter-report.py",
+                [str(csv_file), "--status-enabled-only", "-v"],
+                transport,
+            )
+            en_rows = list(csv.DictReader(io.StringIO(stdout_en)))
+            self.assertEqual(len(en_rows), 1)
+            self.assertEqual(en_rows[0]["ip"], "192.168.50.34")
+            self.assertEqual(en_rows[0]["name"], "Desk Accessories")
+            self.assertIn("; wrote 1 enabled row(s)", stderr_en)
+            self.assertNotIn("Encountered errors", stderr_en)
 
 
 if __name__ == "__main__":
