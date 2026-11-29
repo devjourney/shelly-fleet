@@ -5,7 +5,7 @@ from typing import Any, Optional
 
 import httpx
 
-from common.constants import SHELLY_AUTH_USER
+from common.constants import RPC_SHELLY_LIST_METHODS_PATH, SHELLY_AUTH_USER
 from common.output import vlog
 
 
@@ -268,3 +268,35 @@ async def post_json_with_digest_retry(
         use_nonce_reuse_optimization=use_nonce_reuse_optimization,
         auth_manager=auth_manager,
     )
+
+
+async def fetch_supported_methods(
+    client: httpx.AsyncClient,
+    ip: str,
+    password: str | None,
+    *,
+    verbose: bool = False,
+    use_nonce_reuse_optimization: bool = False,
+    auth_manager: DigestAuthManager | None = None,
+) -> tuple[set[str] | None, bool, str]:
+    """Return (supported_methods, auth_required, error) via Shelly.ListMethods."""
+    res = await get_json_with_digest_retry(
+        client,
+        f"http://{ip}{RPC_SHELLY_LIST_METHODS_PATH}",
+        password,
+        verbose=verbose,
+        device_id=ip,
+        use_nonce_reuse_optimization=use_nonce_reuse_optimization,
+        auth_manager=auth_manager,
+    )
+    if res.error:
+        # Gen1 devices do not implement /rpc/Shelly.ListMethods and return 404.
+        if res.status_code == 404:
+            return set(), res.auth_required, ""
+        return None, res.auth_required, f"Shelly.ListMethods: {res.error}"
+
+    if not isinstance(res.payload, dict) or not isinstance(res.payload.get("methods"), list):
+        return None, res.auth_required, "Shelly.ListMethods: unexpected JSON response"
+
+    methods = {m for m in res.payload["methods"] if isinstance(m, str)}
+    return methods, res.auth_required, ""

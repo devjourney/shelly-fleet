@@ -15,6 +15,7 @@ DEFAULT_RPC_CONCURRENCY = 32
 DEFAULT_SCAN_CONCURRENCY = 64
 
 SHELLY_DISCOVERY_PATH = "/shelly"
+RPC_SHELLY_LIST_METHODS_PATH = "/rpc/Shelly.ListMethods"
 RPC_GET_STATUS_PATH = "/rpc/Shelly.GetStatus"
 RPC_CHECK_UPDATE_STABLE_PATH = "/rpc/Shelly.CheckForUpdate?stage=stable"
 RPC_UPDATE_STABLE_PATH = "/rpc/Shelly.Update?stage=stable"
@@ -25,6 +26,9 @@ RPC_CLOUD_GET_STATUS_PATH = "/rpc/Cloud.GetStatus"
 RPC_MATTER_GET_CONFIG_PATH = "/rpc/Matter.GetConfig"
 RPC_MATTER_SET_CONFIG_PATH = "/rpc/Matter.SetConfig"
 RPC_MATTER_GET_STATUS_PATH = "/rpc/Matter.GetStatus"
+RPC_MODBUS_GET_CONFIG_PATH = "/rpc/Modbus.GetConfig"
+RPC_MODBUS_SET_CONFIG_PATH = "/rpc/Modbus.SetConfig"
+RPC_MODBUS_GET_STATUS_PATH = "/rpc/Modbus.GetStatus"
 RPC_SYS_GET_CONFIG_PATH = "/rpc/Sys.GetConfig"
 RPC_SYS_SET_CONFIG_PATH = "/rpc/Sys.SetConfig"
 RPC_SYS_GET_STATUS_PATH = "/rpc/Sys.GetStatus"

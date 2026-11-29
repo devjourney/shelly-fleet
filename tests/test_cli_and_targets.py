@@ -438,6 +438,8 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "disable-cloud.py",
             "matter-report.py",
             "disable-matter.py",
+            "modbus-report.py",
+            "disable-modbus.py",
             "update-time-settings.py",
         ):
             with self.assertRaises(SystemExit) as cm:
@@ -755,6 +757,124 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(en_rows[0]["name"], "Desk Accessories")
             self.assertIn("; wrote 1 enabled row(s)", stderr_en)
             self.assertNotIn("Encountered errors", stderr_en)
+
+    async def test_modbus_report_and_disable_modbus_with_reboot_and_unsupported(self) -> None:
+        state = {
+            "modbus_enabled": True,
+            "reboot_called": False,
+            "poll_count": 0,
+            "unsupported_modbus_calls": 0,
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            path = request.url.path
+
+            if host == "192.168.50.189":
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={"methods": ["Shelly.ListMethods", "Modbus.GetConfig", "Modbus.SetConfig", "Modbus.GetStatus"]},
+                    )
+                if path == "/rpc/Modbus.GetConfig":
+                    return httpx.Response(200, json={"enable": state["modbus_enabled"]})
+                if path == "/rpc/Modbus.GetStatus":
+                    return httpx.Response(
+                        200,
+                        json={"enabled": True} if state["modbus_enabled"] else {},
+                    )
+                if path == "/rpc/Sys.GetStatus":
+                    if not state["reboot_called"]:
+                        return httpx.Response(200, json={"uptime": 400, "restart_required": False})
+                    state["poll_count"] += 1
+                    if state["poll_count"] == 1:
+                        return httpx.Response(200, json={"uptime": 402, "restart_required": True})
+                    return httpx.Response(200, json={"uptime": 5, "restart_required": False})
+                if path == "/rpc/Modbus.SetConfig":
+                    state["modbus_enabled"] = False
+                    return httpx.Response(200, json={"restart_required": True})
+                if path == "/rpc/Shelly.Reboot":
+                    state["reboot_called"] = True
+                    return httpx.Response(200, json={})
+
+            if host == "192.168.50.63":
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={"methods": ["Shelly.ListMethods", "Modbus.GetConfig", "Modbus.SetConfig", "Modbus.GetStatus"]},
+                    )
+                if path == "/rpc/Modbus.GetConfig":
+                    return httpx.Response(200, json={"enable": False})
+                if path == "/rpc/Modbus.GetStatus":
+                    return httpx.Response(200, json={})
+
+            if host == "192.168.50.34":
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={"methods": ["Shelly.ListMethods", "Sys.GetConfig", "WiFi.GetConfig"]},
+                    )
+                if path.startswith("/rpc/Modbus."):
+                    state["unsupported_modbus_calls"] += 1
+                    return httpx.Response(500, text="Modbus.* should not be called when absent from ListMethods")
+
+            return httpx.Response(500, text="unexpected mock request")
+
+        transport = httpx.MockTransport(handler)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            csv_file.write_text(
+                "ip,name,version\n"
+                "192.168.50.189,East Spigot,2.2.0\n"
+                "192.168.50.63,Kettle,2.2.0\n"
+                "192.168.50.34,Desk Accessories,2.2.0\n",
+                encoding="utf-8",
+            )
+
+            # 1) modbus-report.py --status-enabled-only finds only East Spigot
+            rep_out, rep_err = await self._run_script_main(
+                "modbus-report.py",
+                [str(csv_file), "--status-enabled-only"],
+                transport,
+            )
+            rep_rows = list(csv.DictReader(io.StringIO(rep_out)))
+            self.assertEqual(len(rep_rows), 1)
+            self.assertEqual(rep_rows[0]["ip"], "192.168.50.189")
+            self.assertEqual(rep_rows[0]["modbus.enable"], "True")
+            self.assertEqual(rep_rows[0]["modbus.enabled"], "True")
+            self.assertIn(
+                "Checked 3 device(s): 2 ok (1 modbus enabled), 1 unsupported, 0 error(s); wrote 1 enabled row(s)",
+                rep_err,
+            )
+
+            # 2) disable-modbus.py disables East Spigot (with reboot), skips Kettle, marks Desk Accessories unsupported
+            dis_out, dis_err = await self._run_script_main(
+                "disable-modbus.py",
+                [
+                    str(csv_file),
+                    "--reboot-initial-wait",
+                    "0",
+                    "--reboot-poll-interval",
+                    "0.01",
+                    "-v",
+                ],
+                transport,
+            )
+            dis_rows = list(csv.DictReader(io.StringIO(dis_out)))
+            self.assertEqual(len(dis_rows), 3)
+            self.assertEqual(dis_rows[0]["modbus_enabled_before"], "True")
+            self.assertEqual(dis_rows[0]["modbus_enabled_after"], "False")
+            self.assertEqual(dis_rows[0]["changed"], "True")
+            self.assertEqual(dis_rows[0]["restart_required"], "True")
+            self.assertEqual(dis_rows[0]["rebooted"], "True")
+            self.assertEqual(dis_rows[1]["set_called"], "False")
+            self.assertEqual(dis_rows[2]["error"], "Modbus not supported")
+            self.assertEqual(state["unsupported_modbus_calls"], 0)
+            self.assertTrue(state["reboot_called"])
+            self.assertIn(
+                "Checked 3 device(s): 1 disabled (1 rebooted), 1 already disabled, 1 unsupported, 0 error(s)",
+                dis_err,
+            )
 
 
 if __name__ == "__main__":
