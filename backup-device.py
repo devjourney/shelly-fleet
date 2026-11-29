@@ -5,7 +5,6 @@ import base64
 from datetime import datetime
 import io
 import ipaddress
-import json
 import os
 from pathlib import Path
 import re
@@ -13,12 +12,11 @@ import socket
 import sys
 import time
 from typing import Any
-from urllib.parse import urlparse
 import zipfile
 
 import httpx
 
-from common.cli import add_auth_args, add_timeout_args, add_verbose_arg, resolve_password
+from common.cli import add_auth_args, add_device_arg, add_timeout_args, add_verbose_arg, resolve_password
 from common.constants import (
     DEFAULT_BACKUP_CHUNK_SIZE,
     DEFAULT_BACKUP_INITIAL_WAIT,
@@ -34,20 +32,23 @@ from common.constants import (
     RPC_SYS_GET_STATUS_PATH,
     SHELLY_DISCOVERY_PATH,
 )
+from common.output import format_device_label, print_error, print_status, vlog
 from common.rpc import (
     DigestAuthManager,
     RpcCallResult,
     build_timeout,
+    extract_rpc_error_detail,
     get_json_with_digest_retry,
     is_v2_or_newer_firmware,
 )
+from common.targets import TargetResolutionError, resolve_single_device_host
 
 
 class BackupError(RuntimeError):
     """Raised when a device backup operation cannot complete."""
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
             "Create, generate via reboot, and download a configuration backup archive "
@@ -55,10 +56,7 @@ def parse_args() -> argparse.Namespace:
             "and Sys.DownloadBackup."
         )
     )
-    p.add_argument(
-        "host",
-        help="IP address or *.local mDNS hostname of the Shelly device (e.g. 192.168.1.50 or shellyplug.local)",
-    )
+    add_device_arg(p)
     p.add_argument(
         "output_dir",
         help="Directory path where the backup .zip file will be saved",
@@ -105,7 +103,7 @@ def parse_args() -> argparse.Namespace:
     )
     add_verbose_arg(p)
 
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if args.chunk_size <= 0:
         p.error("--chunk-size must be a positive integer")
     if args.reboot_delay_ms < 0:
@@ -116,37 +114,8 @@ def parse_args() -> argparse.Namespace:
         p.error("--reboot-wait-timeout must be > 0")
 
     args.password = resolve_password(args.password)
+    args.host = args.target
     return args
-
-
-def _normalize_host(raw_host: str) -> str:
-    value = raw_host.strip()
-    if "://" in value:
-        parsed = urlparse(value)
-        if parsed.netloc:
-            value = parsed.netloc
-    value = value.rstrip("/")
-    if not value:
-        raise BackupError("Device host/IP cannot be empty")
-    return value
-
-
-def _extract_rpc_error_detail(result: RpcCallResult) -> str:
-    base = result.error or "unknown RPC error"
-    if not result.response_text:
-        return base
-    try:
-        body = json.loads(result.response_text)
-    except ValueError:
-        return base
-    if isinstance(body, dict):
-        msg = body.get("message")
-        code = body.get("code")
-        if isinstance(msg, str) and msg.strip():
-            if code is not None:
-                return f"{base} (code={code}: {msg.strip()})"
-            return f"{base} ({msg.strip()})"
-    return base
 
 
 def _encode_ip_for_filename(ip_value: str) -> str:
@@ -175,7 +144,6 @@ def build_backup_filename(ip_address: str, friendly_name: str, *, now: datetime 
 async def _resolve_device_ip(
     host: str,
     client: httpx.AsyncClient,
-    username: str,
     password: str | None,
     *,
     verbose: bool,
@@ -208,7 +176,6 @@ async def _resolve_device_ip(
     status_res = await get_json_with_digest_retry(
         client,
         f"http://{host}{RPC_GET_STATUS_PATH}",
-        username,
         password,
         verbose=verbose,
         device_id=host,
@@ -237,7 +204,6 @@ async def _resolve_device_ip(
 async def _fetch_device_metadata(
     client: httpx.AsyncClient,
     host: str,
-    username: str,
     password: str | None,
     *,
     verbose: bool,
@@ -247,14 +213,13 @@ async def _fetch_device_metadata(
     res = await get_json_with_digest_retry(
         client,
         shelly_url,
-        username,
         password,
         verbose=verbose,
         device_id=host,
         auth_manager=auth_manager,
     )
     if res.error:
-        raise BackupError(f"Failed to query {shelly_url}: {_extract_rpc_error_detail(res)}")
+        raise BackupError(f"Failed to query {shelly_url}: {extract_rpc_error_detail(res)}")
     if not isinstance(res.payload, dict):
         raise BackupError(f"Unexpected response from {shelly_url}")
 
@@ -278,7 +243,6 @@ async def _fetch_device_metadata(
         cfg_res = await get_json_with_digest_retry(
             client,
             f"http://{host}{RPC_SYS_GET_CONFIG_PATH}",
-            username,
             password,
             verbose=verbose,
             device_id=host,
@@ -307,7 +271,6 @@ async def _wait_for_post_reboot_backup(
     client: httpx.AsyncClient,
     *,
     host: str,
-    username: str,
     password: str | None,
     verbose: bool,
     use_nonce_opt: bool,
@@ -319,8 +282,7 @@ async def _wait_for_post_reboot_backup(
     wait_timeout: float,
 ) -> dict[str, Any]:
     if initial_wait > 0:
-        if verbose:
-            print(f"Waiting {initial_wait:.1f}s before polling post-reboot status...", file=sys.stderr)
+        vlog(verbose, f"Waiting {initial_wait:.1f}s before polling post-reboot status...")
         await asyncio.sleep(initial_wait)
 
     deadline = time.monotonic() + wait_timeout
@@ -331,17 +293,16 @@ async def _wait_for_post_reboot_backup(
         res = await get_json_with_digest_retry(
             client,
             status_url,
-            username,
             password,
             verbose=verbose,
+            log_request=False,
             device_id=host,
             use_nonce_reuse_optimization=use_nonce_opt,
             auth_manager=auth_manager,
         )
         if res.error:
-            last_error = _extract_rpc_error_detail(res)
-            if verbose:
-                print(f"Device not ready yet ({last_error}); retrying...", file=sys.stderr)
+            last_error = extract_rpc_error_detail(res)
+            vlog(verbose, f"Device not ready yet ({last_error}); retrying...")
             await asyncio.sleep(poll_interval)
             continue
 
@@ -358,8 +319,7 @@ async def _wait_for_post_reboot_backup(
         # Sys.CreateBackup sets restart_required=true and reboot clears it to false.
         if restart_required:
             last_error = "device has not completed reboot yet (restart_required=true)"
-            if verbose:
-                print(f"{last_error}; retrying...", file=sys.stderr)
+            vlog(verbose, f"{last_error}; retrying...")
             await asyncio.sleep(poll_interval)
             continue
 
@@ -389,8 +349,7 @@ async def _wait_for_post_reboot_backup(
         else:
             last_error = "Sys.GetStatus did not report a backup object"
 
-        if verbose:
-            print(f"Post-reboot check pending ({last_error}); retrying...", file=sys.stderr)
+        vlog(verbose, f"Post-reboot check pending ({last_error}); retrying...")
         await asyncio.sleep(poll_interval)
 
     detail = f" ({last_error})" if last_error else ""
@@ -401,7 +360,6 @@ async def _download_backup_chunks(
     client: httpx.AsyncClient,
     *,
     host: str,
-    username: str,
     password: str | None,
     chunk_size: int,
     verbose: bool,
@@ -419,9 +377,9 @@ async def _download_backup_chunks(
             res = await get_json_with_digest_retry(
                 client,
                 url,
-                username,
                 password,
                 verbose=verbose,
+                log_request=False,
                 device_id=host,
                 use_nonce_reuse_optimization=use_nonce_opt,
                 auth_manager=auth_manager,
@@ -429,18 +387,17 @@ async def _download_backup_chunks(
             if not res.error:
                 break
             if attempt < max_chunk_retries:
-                if verbose:
-                    print(
-                        f"Chunk download at offset={offset} failed (attempt {attempt}/{max_chunk_retries}: "
-                        f"{_extract_rpc_error_detail(res)}); retrying...",
-                        file=sys.stderr,
-                    )
+                vlog(
+                    verbose,
+                    f"Chunk download at offset={offset} failed (attempt {attempt}/{max_chunk_retries}: "
+                    f"{extract_rpc_error_detail(res)}); retrying...",
+                )
                 await asyncio.sleep(1.5 * attempt)
 
         assert res is not None
         if res.error:
             raise BackupError(
-                f"Sys.DownloadBackup failed at offset={offset}: {_extract_rpc_error_detail(res)}"
+                f"Sys.DownloadBackup failed at offset={offset}: {extract_rpc_error_detail(res)}"
             )
 
         if not isinstance(res.payload, dict):
@@ -461,11 +418,10 @@ async def _download_backup_chunks(
         archive.extend(chunk)
         offset += len(chunk)
 
-        if verbose:
-            print(
-                f"Downloaded chunk: {len(chunk)} bytes (total={len(archive)}, left={left})",
-                file=sys.stderr,
-            )
+        vlog(
+            verbose,
+            f"Downloaded chunk: {len(chunk)} bytes (total={len(archive)}, left={left})",
+        )
 
         if left <= 0:
             break
@@ -476,19 +432,24 @@ async def _download_backup_chunks(
 
 
 async def backup_device(args: argparse.Namespace) -> Path:
-    host = _normalize_host(args.host)
+    raw_target = getattr(args, "target", None) or getattr(args, "host", "")
+    try:
+        resolved = await resolve_single_device_host(raw_target, verbose=args.verbose)
+    except TargetResolutionError as e:
+        raise BackupError(str(e)) from e
+
+    host = resolved.connect_host
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     timeout = build_timeout(args.timeout, connect=args.connect_timeout, read=args.read_timeout)
-    auth_manager = DigestAuthManager(args.username, args.password) if args.password else None
+    auth_manager = DigestAuthManager(args.password) if args.password else None
 
     async with httpx.AsyncClient(timeout=timeout) as client:
-        print(f"Connecting to {host}...", file=sys.stderr)
+        print_status(f"Connecting to {host}...")
         meta = await _fetch_device_metadata(
             client,
             host,
-            args.username,
             args.password,
             verbose=args.verbose,
             auth_manager=auth_manager,
@@ -500,23 +461,21 @@ async def backup_device(args: argparse.Namespace) -> Path:
         device_ip = await _resolve_device_ip(
             host,
             client,
-            args.username,
             args.password,
             verbose=args.verbose,
             use_nonce_opt=use_nonce_opt,
             auth_manager=auth_manager,
         )
 
-        print(
-            f"Identified device '{friendly_name}' (ip={device_ip}, fw={version or 'unknown'})",
-            file=sys.stderr,
+        print_status(
+            f"Identified device {format_device_label(device_ip, friendly_name)} "
+            f"(fw={version or 'unknown'})"
         )
 
         # Verify auth and record pre-backup Sys.GetStatus before initiating backup/reboot
         pre_status_res = await get_json_with_digest_retry(
             client,
             f"http://{host}{RPC_SYS_GET_STATUS_PATH}",
-            args.username,
             args.password,
             verbose=args.verbose,
             device_id=host,
@@ -524,7 +483,7 @@ async def backup_device(args: argparse.Namespace) -> Path:
             auth_manager=auth_manager,
         )
         if pre_status_res.error:
-            raise BackupError(f"Sys.GetStatus failed: {_extract_rpc_error_detail(pre_status_res)}")
+            raise BackupError(f"Sys.GetStatus failed: {extract_rpc_error_detail(pre_status_res)}")
 
         pre_status = pre_status_res.payload if isinstance(pre_status_res.payload, dict) else {}
         pre_backup = pre_status.get("backup") if isinstance(pre_status.get("backup"), dict) else {}
@@ -536,11 +495,10 @@ async def backup_device(args: argparse.Namespace) -> Path:
         if args.encrypt:
             create_url = f"{create_url}?encrypt=true"
 
-        print("Requesting backup via Sys.CreateBackup...", file=sys.stderr)
+        print_status("Requesting backup via Sys.CreateBackup...")
         create_res = await get_json_with_digest_retry(
             client,
             create_url,
-            args.username,
             args.password,
             verbose=args.verbose,
             device_id=host,
@@ -551,9 +509,9 @@ async def backup_device(args: argparse.Namespace) -> Path:
             if create_res.status_code == 404:
                 raise BackupError(
                     f"Sys.CreateBackup is not supported on this device/firmware (fw={version or 'unknown'}): "
-                    f"{_extract_rpc_error_detail(create_res)}"
+                    f"{extract_rpc_error_detail(create_res)}"
                 )
-            raise BackupError(f"Sys.CreateBackup failed: {_extract_rpc_error_detail(create_res)}")
+            raise BackupError(f"Sys.CreateBackup failed: {extract_rpc_error_detail(create_res)}")
 
         create_payload = create_res.payload if isinstance(create_res.payload, dict) else {}
         encryption_key = create_payload.get("key") if args.encrypt else None
@@ -562,11 +520,10 @@ async def backup_device(args: argparse.Namespace) -> Path:
 
         # Trigger reboot so the device writes the backup archive on early boot
         reboot_url = f"http://{host}{RPC_SHELLY_REBOOT_PATH}?delay_ms={args.reboot_delay_ms}"
-        print(f"Rebooting device via Shelly.Reboot (delay_ms={args.reboot_delay_ms})...", file=sys.stderr)
+        print_status(f"Rebooting device via Shelly.Reboot (delay_ms={args.reboot_delay_ms})...")
         reboot_res = await get_json_with_digest_retry(
             client,
             reboot_url,
-            args.username,
             args.password,
             verbose=args.verbose,
             device_id=host,
@@ -574,16 +531,15 @@ async def backup_device(args: argparse.Namespace) -> Path:
             auth_manager=auth_manager,
         )
         if reboot_res.error:
-            raise BackupError(f"Shelly.Reboot failed: {_extract_rpc_error_detail(reboot_res)}")
+            raise BackupError(f"Shelly.Reboot failed: {extract_rpc_error_detail(reboot_res)}")
 
         if auth_manager:
             auth_manager.reset(host)
 
-        print("Waiting for device to reboot and generate backup...", file=sys.stderr)
+        print_status("Waiting for device to reboot and generate backup...")
         await _wait_for_post_reboot_backup(
             client,
             host=host,
-            username=args.username,
             password=args.password,
             verbose=args.verbose,
             use_nonce_opt=use_nonce_opt,
@@ -595,11 +551,10 @@ async def backup_device(args: argparse.Namespace) -> Path:
             wait_timeout=args.reboot_wait_timeout,
         )
 
-        print("Downloading backup chunks via Sys.DownloadBackup...", file=sys.stderr)
+        print_status("Downloading backup chunks via Sys.DownloadBackup...")
         archive_bytes = await _download_backup_chunks(
             client,
             host=host,
-            username=args.username,
             password=args.password,
             chunk_size=args.chunk_size,
             verbose=args.verbose,
@@ -621,9 +576,9 @@ async def backup_device(args: argparse.Namespace) -> Path:
         fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as key_file:
             key_file.write(f"{encryption_key}\n")
-        print(f"Saved encryption key to {key_path}", file=sys.stderr)
+        print_status(f"Saved encryption key to {key_path}")
 
-    print(f"Saved backup to {backup_path} ({len(archive_bytes)} bytes)", file=sys.stderr)
+    print_status(f"Saved backup to {backup_path} ({len(archive_bytes)} bytes)")
     return backup_path
 
 
@@ -632,7 +587,7 @@ async def main() -> None:
     try:
         backup_path = await backup_device(args)
     except BackupError as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print_error(str(e))
         sys.exit(1)
 
     print(backup_path)

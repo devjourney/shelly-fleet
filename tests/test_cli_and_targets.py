@@ -1,0 +1,612 @@
+import csv
+import importlib.util
+import io
+from pathlib import Path
+import socket
+import tempfile
+from typing import Any
+import unittest
+from unittest import mock
+
+import httpx
+
+from common.targets import (
+    TargetResolutionError,
+    build_hostname_candidates,
+    classify_target,
+    load_target_devices,
+    parse_shelly_discovery_payload,
+    resolve_single_device_host,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_script_module(script_name: str) -> Any:
+    module_name = script_name.replace("-", "_").removesuffix(".py")
+    spec = importlib.util.spec_from_file_location(module_name, REPO_ROOT / script_name)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TargetResolutionTests(unittest.IsolatedAsyncioTestCase):
+    def test_classify_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "devices.csv"
+            csv_path.write_text("ip,name\n192.168.1.10,Plug\n", encoding="utf-8")
+
+            no_ext_path = Path(tmpdir) / "device_list"
+            no_ext_path.write_text("ip,name\n", encoding="utf-8")
+
+            self.assertEqual(classify_target(str(csv_path)), "csv")
+            self.assertEqual(classify_target(str(no_ext_path)), "csv")
+            self.assertEqual(classify_target("192.168.1.50"), "device")
+            self.assertEqual(classify_target("http://192.168.1.50/"), "device")
+            self.assertEqual(classify_target("Kettle"), "device")
+            self.assertEqual(classify_target("Donna's Bedside Lamp"), "device")
+            self.assertEqual(classify_target("Washer/Dryer"), "device")
+
+            # Missing .csv path must error immediately rather than falling back to DNS
+            with self.assertRaisesRegex(TargetResolutionError, "CSV file not found"):
+                classify_target(str(Path(tmpdir) / "missing.csv"))
+            with self.assertRaisesRegex(TargetResolutionError, "CSV file not found"):
+                classify_target("nonexistent.csv")
+            with self.assertRaisesRegex(TargetResolutionError, "CSV file not found"):
+                classify_target("./missing_list")
+            with self.assertRaisesRegex(TargetResolutionError, "CSV file not found"):
+                classify_target(str(Path(tmpdir) / "missing_no_ext"))
+            with self.assertRaisesRegex(TargetResolutionError, "is a directory"):
+                classify_target(tmpdir)
+
+    def test_build_hostname_candidates(self) -> None:
+        cands = build_hostname_candidates("Donna's Bedside Lamp")
+        self.assertIn("Donna-s-Bedside-Lamp", cands)
+        self.assertIn("Donna-s-Bedside-Lamp.local", cands)
+
+        amp_cands = build_hostname_candidates("Shed Radio & Vacuum")
+        self.assertEqual(amp_cands[0], "Shed-Radio---Vacuum")
+        self.assertIn("Shed-Radio-Vacuum", amp_cands)
+        self.assertIn("Shed-Radio---Vacuum.local", amp_cands)
+
+        mdns_cands = build_hostname_candidates("shellyplug.local")
+        self.assertEqual(mdns_cands[0], "shellyplug.local")
+        self.assertNotIn("shellyplug.local.local", mdns_cands)
+
+    async def test_resolve_single_device_host_ip_and_friendly_name(self) -> None:
+        ip_res = await resolve_single_device_host("192.168.50.34")
+        self.assertEqual(ip_res.ip, "192.168.50.34")
+        self.assertEqual(ip_res.connect_host, "192.168.50.34")
+
+        url_res = await resolve_single_device_host("http://192.168.50.34:8080/")
+        self.assertEqual(url_res.ip, "192.168.50.34")
+        self.assertEqual(url_res.connect_host, "192.168.50.34:8080")
+
+        async def fake_getaddrinfo(host: str, port: Any, family: int = 0, type: int = 0, *args: Any, **kwargs: Any) -> Any:
+            if host == "Donna-s-Bedside-Lamp" and family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.50.163", port))]
+            if host == "shellyplug.local" and family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.50.94", port))]
+            raise socket.gaierror(-2, "Name or service not known")
+
+        loop = mock.MagicMock()
+        loop.getaddrinfo = mock.AsyncMock(side_effect=fake_getaddrinfo)
+        with mock.patch("asyncio.get_running_loop", return_value=loop):
+            friendly_res = await resolve_single_device_host("Donna's Bedside Lamp")
+            self.assertEqual(friendly_res.ip, "192.168.50.163")
+            self.assertEqual(friendly_res.connect_host, "192.168.50.163")
+            self.assertEqual(friendly_res.hostname, "Donna-s-Bedside-Lamp")
+
+            mdns_fallback_res = await resolve_single_device_host("shellyplug")
+            self.assertEqual(mdns_fallback_res.ip, "192.168.50.94")
+            self.assertEqual(mdns_fallback_res.hostname, "shellyplug.local")
+
+            with self.assertRaisesRegex(TargetResolutionError, "Could not resolve device"):
+                await resolve_single_device_host("Unknown Lamp")
+
+        # Single-device resolver rejects CSV files
+        with self.assertRaisesRegex(TargetResolutionError, "Expected a single device"):
+            await resolve_single_device_host("devices.csv")
+
+    async def test_load_target_devices_single_device_probes_shelly(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/shelly":
+                return httpx.Response(
+                    200,
+                    json={
+                        "name": "Kettle",
+                        "id": "shelly1pmg4-7c2c6778b920",
+                        "model": "S4SW-001P16EU",
+                        "gen": 4,
+                        "ver": "2.0.1",
+                        "app": "S1PMG4",
+                        "auth_en": True,
+                    },
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            headers, rows, is_csv = await load_target_devices("192.168.50.63", client)
+
+        self.assertFalse(is_csv)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["ip"], "192.168.50.63")
+        self.assertEqual(rows[0]["name"], "Kettle")
+        self.assertEqual(rows[0]["generation"], "Gen4")
+        self.assertEqual(rows[0]["version"], "2.0.1")
+        self.assertEqual(rows[0]["auth_enabled"], "True")
+        self.assertIn("name", headers)
+
+    def test_parse_shelly_discovery_gen1(self) -> None:
+        row = parse_shelly_discovery_payload(
+            "192.168.50.10",
+            {"type": "SHSW-1", "mac": "AABBCCDDEEFF", "auth": False, "fw": "20230913-112003/v1.14.0"},
+        )
+        assert row is not None
+        self.assertEqual(row["generation"], "Gen1")
+        self.assertEqual(row["model_or_type"], "SHSW-1")
+        self.assertEqual(row["auth_enabled"], False)
+
+
+class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def _mock_transport(self) -> httpx.MockTransport:
+        def handler(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            path = request.url.path
+
+            if host == "192.168.50.63":
+                if path == "/shelly":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "name": "Kettle",
+                            "id": "shelly1pmg4-7c2c6778b920",
+                            "model": "S4SW-001P16EU",
+                            "gen": 4,
+                            "ver": "2.0.0",
+                            "app": "S1PMG4",
+                            "auth_en": False,
+                        },
+                    )
+                if path == "/rpc/Shelly.GetStatus":
+                    return httpx.Response(200, json={"sys": {"uptime": 123}, "wifi": {"sta_ip": "192.168.50.63"}})
+                if path == "/rpc/Shelly.CheckForUpdate":
+                    return httpx.Response(200, json={"stable": {"version": "2.0.1"}})
+                if path == "/rpc/WiFi.GetConfig":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "ap": {"enable": False},
+                            "sta": {"enable": True, "ssid": "MainNet"},
+                            "sta1": {"enable": False, "ssid": ""},
+                        },
+                    )
+                if path == "/rpc/Cloud.GetConfig":
+                    return httpx.Response(200, json={"enable": True, "server": "shelly-api-eu.shelly.cloud:6022/jrpc"})
+                if path == "/rpc/Cloud.GetStatus":
+                    return httpx.Response(200, json={"connected": True})
+                if path == "/rpc/Matter.GetConfig":
+                    return httpx.Response(404, text="No handler for Matter.GetConfig")
+                if path == "/rpc/Sys.GetConfig":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "location": {"tz": "America/New_York", "lat": 40.7128, "lon": -74.006},
+                            "sntp": {"server": "time.cloudflare.com"},
+                        },
+                    )
+
+            if host == "192.168.50.34":
+                if path == "/shelly":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "name": "Desk Accessories",
+                            "id": "shelly2pmg3-b08184f1f168",
+                            "model": "S3SW-002P16EU",
+                            "gen": 3,
+                            "ver": "2.0.1",
+                            "app": "S2PMG3",
+                            "auth_en": False,
+                        },
+                    )
+                if path == "/rpc/Shelly.CheckForUpdate":
+                    return httpx.Response(200, json={"stable": {"version": "2.0.1"}})
+                if path == "/rpc/Cloud.GetConfig":
+                    return httpx.Response(200, json={"enable": False, "server": ""})
+                if path == "/rpc/Cloud.GetStatus":
+                    return httpx.Response(200, json={"connected": False})
+                if path == "/rpc/Matter.GetConfig":
+                    return httpx.Response(200, json={"enable": False})
+
+            return httpx.Response(500, text="unexpected mock request")
+
+        return httpx.MockTransport(handler)
+
+    async def _run_script_main(
+        self,
+        script_name: str,
+        argv: list[str],
+        transport: httpx.MockTransport,
+    ) -> tuple[str, str]:
+        mod = load_script_module(script_name)
+        orig_async_client = httpx.AsyncClient
+
+        def patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = transport
+            return orig_async_client(*args, **kwargs)
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch("sys.argv", [script_name, *argv]),
+            mock.patch("httpx.AsyncClient", side_effect=patched_client),
+            mock.patch("sys.stdout", stdout_buf),
+            mock.patch("sys.stderr", stderr_buf),
+        ):
+            await mod.main()
+
+        return stdout_buf.getvalue(), stderr_buf.getvalue()
+
+    async def test_wifi_report_single_ip_and_verbose(self) -> None:
+        transport = self._mock_transport()
+        stdout, stderr = await self._run_script_main("wifi-report.py", ["192.168.50.63", "-v"], transport)
+
+        rows = list(csv.DictReader(io.StringIO(stdout)))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["ip"], "192.168.50.63")
+        self.assertEqual(rows[0]["name"], "Kettle")
+        self.assertEqual(rows[0]["sta.ssid"], "MainNet")
+
+        self.assertIn("[verbose] Target '192.168.50.63' is IP literal 192.168.50.63", stderr)
+        self.assertIn("[verbose] Identified 192.168.50.63 (Kettle): Gen4 S4SW-001P16EU", stderr)
+        self.assertIn("[verbose] [1/1] 192.168.50.63 (Kettle): ap.enable=False", stderr)
+        self.assertIn("Checked 1 device(s): 1 ok (0 AP enabled), 0 error(s)", stderr)
+
+    async def test_check_for_update_single_name_and_up_to_date_header(self) -> None:
+        transport = self._mock_transport()
+
+        async def fake_getaddrinfo(host: str, port: Any, family: int = 0, type: int = 0, *args: Any, **kwargs: Any) -> Any:
+            if host == "Desk-Accessories" and family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.50.34", port))]
+            if host == "Kettle" and family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.50.63", port))]
+            raise socket.gaierror(-2, "Name or service not known")
+
+        loop = mock.MagicMock()
+        loop.getaddrinfo = mock.AsyncMock(side_effect=fake_getaddrinfo)
+
+        with mock.patch("asyncio.get_running_loop", return_value=loop):
+            # Up-to-date device still writes valid CSV header row
+            stdout_ok, stderr_ok = await self._run_script_main(
+                "check-for-update.py",
+                ["Desk Accessories"],
+                transport,
+            )
+            self.assertEqual(
+                stdout_ok.strip(),
+                "ip,name,current_firmware_version,available_firmware_version,auth_required",
+            )
+            self.assertIn("[1/1] 192.168.50.34 (Desk Accessories): up-to-date (fw=2.0.1)", stderr_ok)
+            self.assertIn("Checked 1 device(s): 1 up-to-date, 0 update(s) available, 0 error(s)", stderr_ok)
+
+            # Device with update available outputs row with discovered name and current version
+            stdout_upd, stderr_upd = await self._run_script_main(
+                "check-for-update.py",
+                ["Kettle"],
+                transport,
+            )
+            upd_rows = list(csv.DictReader(io.StringIO(stdout_upd)))
+            self.assertEqual(len(upd_rows), 1)
+            self.assertEqual(upd_rows[0]["ip"], "192.168.50.63")
+            self.assertEqual(upd_rows[0]["name"], "Kettle")
+            self.assertEqual(upd_rows[0]["current_firmware_version"], "2.0.0")
+            self.assertEqual(upd_rows[0]["available_firmware_version"], "2.0.1")
+            self.assertIn("[1/1] 192.168.50.63 (Kettle): update-available (2.0.0 -> 2.0.1)", stderr_upd)
+
+    async def test_get_status_stdout_and_file_modes(self) -> None:
+        transport = self._mock_transport()
+
+        # Single device to stdout (no output_csv required)
+        stdout, stderr = await self._run_script_main("get-status.py", ["192.168.50.63"], transport)
+        rows = list(csv.DictReader(io.StringIO(stdout)))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["name"], "Kettle")
+        self.assertEqual(rows[0]["status.sys.uptime"], "123")
+        self.assertIn("Checked 1 device(s): 1 ok, 0 error(s)", stderr)
+
+        # Single device to explicit output_csv file
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_file = Path(tmpdir) / "status.csv"
+            stdout2, stderr2 = await self._run_script_main(
+                "get-status.py",
+                ["192.168.50.63", str(out_file)],
+                transport,
+            )
+            self.assertEqual(stdout2, "")
+            self.assertTrue(out_file.is_file())
+            file_rows = list(csv.DictReader(io.StringIO(out_file.read_text(encoding="utf-8"))))
+            self.assertEqual(len(file_rows), 1)
+            self.assertEqual(file_rows[0]["status.wifi.sta_ip"], "192.168.50.63")
+            self.assertIn(f"Checked 1 device(s): 1 ok, 0 error(s); wrote {out_file}", stderr2)
+
+    async def test_cloud_report_csv_and_status_enabled_only(self) -> None:
+        transport = self._mock_transport()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            csv_file.write_text(
+                "ip,generation,model_or_type,app,id_or_mac,version,auth_enabled,name\n"
+                "192.168.50.34,Gen3,S3SW-002P16EU,S2PMG3,id1,2.0.1,False,Desk Accessories\n"
+                "192.168.50.63,Gen4,S4SW-001P16EU,S1PMG4,id2,2.0.0,False,Kettle\n",
+                encoding="utf-8",
+            )
+            stdout, stderr = await self._run_script_main(
+                "cloud-report.py",
+                [str(csv_file), "--status-enabled-only"],
+                transport,
+            )
+            rows = list(csv.DictReader(io.StringIO(stdout)))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["name"], "Kettle")
+            self.assertIn(
+                "Checked 2 device(s): 2 ok (1 cloud enabled, 1 connected), 0 error(s); wrote 1 enabled row(s)",
+                stderr,
+            )
+
+    async def test_disable_matter_unsupported_is_counted_separately_from_errors(self) -> None:
+        transport = self._mock_transport()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            csv_file.write_text(
+                "ip,name,version\n"
+                "192.168.50.34,Desk Accessories,2.0.1\n"
+                "192.168.50.63,Kettle,2.0.0\n",
+                encoding="utf-8",
+            )
+            stdout, stderr = await self._run_script_main("disable-matter.py", [str(csv_file)], transport)
+            rows = list(csv.DictReader(io.StringIO(stdout)))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[1]["error"], "Matter not supported")
+            self.assertIn(
+                "Checked 2 device(s): 0 disabled, 1 already disabled, 1 unsupported, 0 error(s)",
+                stderr,
+            )
+            self.assertNotIn("Encountered errors", stderr)
+
+    async def test_update_time_settings_single_device_audit_and_update(self) -> None:
+        transport = self._mock_transport()
+        stdout, stderr = await self._run_script_main(
+            "update-time-settings.py",
+            ["192.168.50.63", "-v"],
+            transport,
+        )
+        rows = list(csv.DictReader(io.StringIO(stdout)))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["tz_before"], "America/New_York")
+        self.assertEqual(rows[0]["sntp_server_after"], "time.cloudflare.com")
+        self.assertIn("Checked 1 device(s): 1 ok, 0 error(s)", stderr)
+
+    def test_scan_subnet_parse_args_modes(self) -> None:
+        scan = load_script_module("scan-subnet.py")
+
+        # 1 arg: output CSV with default subnet
+        a1 = scan.parse_args(["output/devices.csv"])
+        self.assertEqual(str(a1.network), "192.168.1.0/24")
+        self.assertEqual(a1.output_csv, "output/devices.csv")
+
+        # 2 args: explicit subnet + output CSV
+        a2 = scan.parse_args(["192.168.50.0/24", "output/devices.csv"])
+        self.assertEqual(str(a2.network), "192.168.50.0/24")
+        self.assertEqual(a2.output_csv, "output/devices.csv")
+
+        # 1 arg: explicit subnet -> stdout
+        a3 = scan.parse_args(["192.168.50.0/24", "-v"])
+        self.assertEqual(str(a3.network), "192.168.50.0/24")
+        self.assertIsNone(a3.output_csv)
+        self.assertTrue(a3.verbose)
+
+    async def test_scan_subnet_stdout_and_verbose(self) -> None:
+        transport = self._mock_transport()
+        stdout, stderr = await self._run_script_main(
+            "scan-subnet.py",
+            ["192.168.50.62/30", "-v"],
+            transport,
+        )
+        rows = list(csv.DictReader(io.StringIO(stdout)))
+        # 192.168.50.62/30 has hosts .61/.62? Wait: .60/30 has .61,.62; 192.168.50.63/32 has .63!
+        stdout32, stderr32 = await self._run_script_main(
+            "scan-subnet.py",
+            ["192.168.50.63/32", "-v"],
+            transport,
+        )
+        rows32 = list(csv.DictReader(io.StringIO(stdout32)))
+        self.assertEqual(len(rows32), 1)
+        self.assertEqual(rows32[0]["ip"], "192.168.50.63")
+        self.assertEqual(rows32[0]["name"], "Kettle")
+        self.assertIn("[verbose] Scanning 1 host(s) in 192.168.50.63/32", stderr32)
+        self.assertIn("[verbose] Discovered 192.168.50.63 (Kettle): Gen4 S4SW-001P16EU", stderr32)
+        self.assertIn("Discovered 1 Shelly device(s) on 192.168.50.63/32 (1 with auth disabled)", stderr32)
+
+    async def test_missing_csv_exits_nonzero_with_clear_error(self) -> None:
+        transport = self._mock_transport()
+        for script in (
+            "get-status.py",
+            "check-for-update.py",
+            "wifi-report.py",
+            "cloud-report.py",
+            "disable-matter.py",
+            "update-time-settings.py",
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                await self._run_script_main(script, ["does-not-exist.csv"], transport)
+            self.assertEqual(cm.exception.code, 1)
+
+    async def test_error_summary_includes_device_name_label(self) -> None:
+        transport = self._mock_transport()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            csv_file.write_text(
+                "ip,name,version\n"
+                "192.168.50.63,Kettle,2.0.0\n"
+                "192.168.50.99,Garage Plug,2.0.0\n",
+                encoding="utf-8",
+            )
+            stdout, stderr = await self._run_script_main("wifi-report.py", [str(csv_file)], transport)
+            rows = list(csv.DictReader(io.StringIO(stdout)))
+            self.assertEqual(len(rows), 2)
+            self.assertIn("Checked 2 device(s): 1 ok (0 AP enabled), 1 error(s)", stderr)
+            self.assertIn("Encountered errors for 1 device(s):", stderr)
+            self.assertIn("  192.168.50.99 (Garage Plug): HTTP 500", stderr)
+
+    async def test_backup_and_restore_reject_csv_and_accept_device_name(self) -> None:
+        import base64
+        import json
+        import zipfile
+
+        # Build a valid unencrypted backup zip in memory
+        zip_buf = io.BytesIO()
+        manifest = {
+            "device_name": "Desk Accessories",
+            "model": "S3SW-002P16EU",
+            "app_name": "S2PMG3",
+            "fw_ver": "2.0.1",
+            "encrypt": False,
+        }
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("manifest.json", json.dumps(manifest))
+            zf.writestr("conf8.json", "{}")
+        archive_bytes = zip_buf.getvalue()
+
+        uptime_state = {"uptime": 100, "rebooted": False}
+
+        def backup_restore_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/shelly":
+                return httpx.Response(
+                    200,
+                    json={
+                        "name": "Desk Accessories",
+                        "id": "shelly2pmg3-b08184f1f168",
+                        "model": "S3SW-002P16EU",
+                        "gen": 3,
+                        "ver": "2.0.1",
+                        "app": "S2PMG3",
+                        "auth_en": False,
+                    },
+                )
+            if path == "/rpc/Sys.GetStatus":
+                return httpx.Response(
+                    200,
+                    json={
+                        "uptime": 5 if uptime_state["rebooted"] else uptime_state["uptime"],
+                        "restart_required": False,
+                        "backup": {"created": 2000 if uptime_state["rebooted"] else 1000},
+                    },
+                )
+            if path == "/rpc/Sys.CreateBackup":
+                return httpx.Response(200, json={})
+            if path == "/rpc/Shelly.Reboot":
+                uptime_state["rebooted"] = True
+                return httpx.Response(200, json={})
+            if path == "/rpc/Sys.DownloadBackup":
+                b64 = base64.b64encode(archive_bytes).decode("ascii")
+                return httpx.Response(200, json={"data": b64, "left": 0})
+            if path == "/rpc/Sys.UploadBackup":
+                return httpx.Response(200, json={"manifest": manifest})
+            if path == "/rpc/Sys.RestoreBackup":
+                uptime_state["rebooted"] = True
+                return httpx.Response(200, json={})
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(backup_restore_handler)
+
+        async def fake_getaddrinfo(host: str, port: Any, family: int = 0, type: int = 0, *args: Any, **kwargs: Any) -> Any:
+            if host == "Desk-Accessories" and family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.50.34", port))]
+            raise socket.gaierror(-2, "Name or service not known")
+
+        loop = mock.MagicMock()
+        loop.getaddrinfo = mock.AsyncMock(side_effect=fake_getaddrinfo)
+
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch("asyncio.get_running_loop", return_value=loop):
+            # Reject CSV target on backup-device.py
+            with self.assertRaises(SystemExit) as cm:
+                await self._run_script_main("backup-device.py", ["devices.csv", tmpdir], transport)
+            self.assertEqual(cm.exception.code, 1)
+
+            # Backup by friendly device name with spaces
+            b_stdout, b_stderr = await self._run_script_main(
+                "backup-device.py",
+                ["Desk Accessories", tmpdir, "--reboot-initial-wait", "0", "--reboot-poll-interval", "0.01", "-v"],
+                transport,
+            )
+            saved_zip = Path(b_stdout.strip())
+            self.assertTrue(saved_zip.is_file())
+            self.assertIn("192-168-50-34_Desk_Accessories.zip", saved_zip.name)
+            self.assertIn("[verbose] Resolved target 'Desk Accessories' -> 192.168.50.34 (via hostname 'Desk-Accessories')", b_stderr)
+            self.assertIn("Identified device 192.168.50.34 (Desk Accessories) (fw=2.0.1)", b_stderr)
+
+            # Restore by friendly device name with spaces
+            uptime_state["rebooted"] = False
+            r_stdout, r_stderr = await self._run_script_main(
+                "restore-device.py",
+                ["Desk Accessories", str(saved_zip), "--reboot-initial-wait", "0", "--reboot-poll-interval", "0.01", "-v"],
+                transport,
+            )
+            self.assertIn("192.168.50.34: restored", r_stdout)
+            self.assertIn("Restore complete on 192.168.50.34 (Desk Accessories):", r_stderr)
+
+    async def test_digest_auth_uses_fixed_admin_user_and_cli_rejects_username_flag(self) -> None:
+        seen_auth_headers: list[str] = []
+
+        def digest_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/shelly":
+                return httpx.Response(
+                    200,
+                    json={
+                        "name": "Kettle",
+                        "id": "shelly1pmg4-7c2c6778b920",
+                        "model": "S4SW-001P16EU",
+                        "gen": 4,
+                        "ver": "2.0.1",
+                        "app": "S1PMG4",
+                        "auth_en": True,
+                    },
+                )
+            auth_hdr = request.headers.get("Authorization")
+            if not auth_hdr:
+                return httpx.Response(
+                    401,
+                    headers={
+                        "WWW-Authenticate": (
+                            'Digest qop="auth", realm="shelly1pmg4-7c2c6778b920", '
+                            'nonce="63709999", algorithm=SHA-256'
+                        )
+                    },
+                )
+            seen_auth_headers.append(auth_hdr)
+            return httpx.Response(
+                200,
+                json={"ap": {"enable": False}, "sta": {"enable": True, "ssid": "LAN"}, "sta1": {"enable": False}},
+            )
+
+        transport = httpx.MockTransport(digest_handler)
+        stdout, _ = await self._run_script_main(
+            "wifi-report.py",
+            ["192.168.50.63", "--password", "secret"],
+            transport,
+        )
+        rows = list(csv.DictReader(io.StringIO(stdout)))
+        self.assertEqual(rows[0]["auth_required"], "True")
+        self.assertEqual(len(seen_auth_headers), 1)
+        self.assertIn('username="admin"', seen_auth_headers[0])
+
+        # --username flag is no longer accepted
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as cm:
+            load_script_module("wifi-report.py").parse_args(["192.168.50.63", "--username", "admin"])
+        self.assertEqual(cm.exception.code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

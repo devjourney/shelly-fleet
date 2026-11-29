@@ -1,8 +1,12 @@
 from dataclasses import dataclass
+import json
 import re
 from typing import Any, Optional
 
 import httpx
+
+from common.constants import SHELLY_AUTH_USER
+from common.output import vlog
 
 
 @dataclass
@@ -18,15 +22,14 @@ class RpcCallResult:
 class DigestAuthManager:
     """Caches DigestAuth instances per device so nonce/nc state can be reused."""
 
-    def __init__(self, username: str, password: str):
-        self.username = username
+    def __init__(self, password: str):
         self.password = password
         self._by_device: dict[str, httpx.DigestAuth] = {}
 
     def get_or_create(self, device_id: str) -> httpx.DigestAuth:
         auth = self._by_device.get(device_id)
         if auth is None:
-            auth = httpx.DigestAuth(self.username, self.password)
+            auth = httpx.DigestAuth(SHELLY_AUTH_USER, self.password)
             self._by_device[device_id] = auth
         return auth
 
@@ -67,15 +70,33 @@ def _format_http_status_error(response: httpx.Response, verbose: bool) -> str:
     return f"HTTP {response.status_code}"
 
 
+def extract_rpc_error_detail(result: RpcCallResult) -> str:
+    base = result.error or "unknown RPC error"
+    if not result.response_text:
+        return base
+    try:
+        body = json.loads(result.response_text)
+    except ValueError:
+        return base
+    if isinstance(body, dict):
+        msg = body.get("message")
+        code = body.get("code")
+        if isinstance(msg, str) and msg.strip():
+            if code is not None:
+                return f"{base} (code={code}: {msg.strip()})"
+            return f"{base} ({msg.strip()})"
+    return base
+
+
 async def _request_json_with_digest_retry(
     client: httpx.AsyncClient,
     method: str,
     url: str,
-    username: str,
     password: str | None,
     *,
     json_body: Any = None,
     verbose: bool = False,
+    log_request: bool = True,
     device_id: str | None = None,
     use_nonce_reuse_optimization: bool = False,
     auth_manager: DigestAuthManager | None = None,
@@ -86,6 +107,8 @@ async def _request_json_with_digest_retry(
     if json_body is not None:
         req_kwargs["json"] = json_body
 
+    do_vlog = verbose and log_request
+
     if use_nonce_reuse_optimization and password and auth_manager:
         try:
             response = await client.request(
@@ -95,12 +118,18 @@ async def _request_json_with_digest_retry(
                 **req_kwargs,
             )
         except httpx.HTTPError as e:
-            return RpcCallResult(error=f"request failed: {_format_http_error(e, verbose)}", exception=e)
+            err = f"request failed: {_format_http_error(e, verbose)}"
+            vlog(do_vlog, f"{method} {url} -> {err}")
+            return RpcCallResult(error=err, exception=e)
 
-        auth_required = response.status_code != 401 and any(h.status_code == 401 for h in response.history)
+        auth_required = response.status_code != 401 and (
+            any(h.status_code == 401 for h in response.history)
+            or "authorization" in response.request.headers
+        )
 
         if response.status_code == 401:
             auth_required = True
+            vlog(do_vlog, f"{method} {url} -> HTTP 401 (resetting cached digest nonce and retrying)")
             auth_manager.reset(target_id)
             try:
                 response = await client.request(
@@ -110,15 +139,19 @@ async def _request_json_with_digest_retry(
                     **req_kwargs,
                 )
             except httpx.HTTPError as e:
+                err = f"authenticated request failed: {_format_http_error(e, verbose)}"
+                vlog(do_vlog, f"{method} {url} -> {err}")
                 return RpcCallResult(
-                    error=f"authenticated request failed: {_format_http_error(e, verbose)}",
+                    error=err,
                     auth_required=True,
                     exception=e,
                 )
 
         if response.status_code != 200:
+            err = _format_http_status_error(response, verbose)
+            vlog(do_vlog, f"{method} {url} -> {err}")
             return RpcCallResult(
-                error=_format_http_status_error(response, verbose),
+                error=err,
                 auth_required=auth_required,
                 status_code=response.status_code,
                 response_text=response.text,
@@ -127,20 +160,27 @@ async def _request_json_with_digest_retry(
         try:
             payload = response.json()
         except ValueError:
+            vlog(do_vlog, f"{method} {url} -> invalid JSON response")
             return RpcCallResult(error="invalid JSON response", auth_required=auth_required, status_code=200)
 
+        auth_note = " (digest auth)" if auth_required else ""
+        vlog(do_vlog, f"{method} {url} -> HTTP 200{auth_note}")
         return RpcCallResult(payload=payload, auth_required=auth_required, status_code=200)
 
     try:
         response = await client.request(method, url, **req_kwargs)
     except httpx.HTTPError as e:
-        return RpcCallResult(error=f"request failed: {_format_http_error(e, verbose)}", exception=e)
+        err = f"request failed: {_format_http_error(e, verbose)}"
+        vlog(do_vlog, f"{method} {url} -> {err}")
+        return RpcCallResult(error=err, exception=e)
 
     if response.status_code == 401:
         auth_required = True
         if not password:
+            err = "authentication required but no --password or SHELLY_PWD provided"
+            vlog(do_vlog, f"{method} {url} -> HTTP 401 ({err})")
             return RpcCallResult(
-                error="authentication required but no --password or SHELLY_PWD provided",
+                error=err,
                 auth_required=True,
                 status_code=401,
             )
@@ -148,18 +188,22 @@ async def _request_json_with_digest_retry(
             if auth_manager and device_id:
                 auth = auth_manager.get_or_create(target_id)
             else:
-                auth = httpx.DigestAuth(username, password)
+                auth = httpx.DigestAuth(SHELLY_AUTH_USER, password)
             response = await client.request(method, url, auth=auth, **req_kwargs)
         except httpx.HTTPError as e:
+            err = f"authenticated request failed: {_format_http_error(e, verbose)}"
+            vlog(do_vlog, f"{method} {url} -> {err}")
             return RpcCallResult(
-                error=f"authenticated request failed: {_format_http_error(e, verbose)}",
+                error=err,
                 auth_required=True,
                 exception=e,
             )
 
     if response.status_code != 200:
+        err = _format_http_status_error(response, verbose)
+        vlog(do_vlog, f"{method} {url} -> {err}")
         return RpcCallResult(
-            error=_format_http_status_error(response, verbose),
+            error=err,
             auth_required=auth_required,
             status_code=response.status_code,
             response_text=response.text,
@@ -168,18 +212,21 @@ async def _request_json_with_digest_retry(
     try:
         payload = response.json()
     except ValueError:
+        vlog(do_vlog, f"{method} {url} -> invalid JSON response")
         return RpcCallResult(error="invalid JSON response", auth_required=auth_required, status_code=200)
 
+    auth_note = " (digest auth)" if auth_required else ""
+    vlog(do_vlog, f"{method} {url} -> HTTP 200{auth_note}")
     return RpcCallResult(payload=payload, auth_required=auth_required, status_code=200)
 
 
 async def get_json_with_digest_retry(
     client: httpx.AsyncClient,
     url: str,
-    username: str,
     password: str | None,
     *,
     verbose: bool = False,
+    log_request: bool = True,
     device_id: str | None = None,
     use_nonce_reuse_optimization: bool = False,
     auth_manager: DigestAuthManager | None = None,
@@ -188,9 +235,9 @@ async def get_json_with_digest_retry(
         client,
         "GET",
         url,
-        username,
         password,
         verbose=verbose,
+        log_request=log_request,
         device_id=device_id,
         use_nonce_reuse_optimization=use_nonce_reuse_optimization,
         auth_manager=auth_manager,
@@ -201,10 +248,10 @@ async def post_json_with_digest_retry(
     client: httpx.AsyncClient,
     url: str,
     json_body: Any,
-    username: str,
     password: str | None,
     *,
     verbose: bool = False,
+    log_request: bool = True,
     device_id: str | None = None,
     use_nonce_reuse_optimization: bool = False,
     auth_manager: DigestAuthManager | None = None,
@@ -213,10 +260,10 @@ async def post_json_with_digest_retry(
         client,
         "POST",
         url,
-        username,
         password,
         json_body=json_body,
         verbose=verbose,
+        log_request=log_request,
         device_id=device_id,
         use_nonce_reuse_optimization=use_nonce_reuse_optimization,
         auth_manager=auth_manager,

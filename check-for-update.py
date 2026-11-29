@@ -7,7 +7,13 @@ from typing import Any, Optional
 
 import httpx
 
-from common.cli import add_auth_args, add_timeout_args, add_verbose_arg, resolve_password
+from common.cli import (
+    add_auth_args,
+    add_target_arg,
+    add_timeout_args,
+    add_verbose_arg,
+    resolve_password,
+)
 from common.constants import (
     DEFAULT_RPC_CONCURRENCY,
     DEFAULT_RPC_TIMEOUT,
@@ -15,27 +21,28 @@ from common.constants import (
     RPC_UPDATE_STABLE_PATH,
     UPDATE_OUTPUT_HEADERS,
 )
-from common.csvio import read_csv_rows, write_stdout_csv
+from common.csvio import write_stdout_csv
+from common.output import format_device_label, print_device_errors, print_error, print_status, vlog
 from common.rpc import (
     DigestAuthManager,
     build_timeout,
     get_json_with_digest_retry,
     is_v2_or_newer_firmware,
 )
+from common.targets import TargetResolutionError, load_target_devices
 from common.types import CsvRow, UpdateResultRow
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
-            "Call /rpc/Shelly.CheckForUpdate for devices listed in a CSV file "
-            "and print only devices with available updates."
+            "Call /rpc/Shelly.CheckForUpdate for a device CSV file or a single device "
+            "(IP address or device name) and output devices with available stable updates as CSV."
         )
     )
-    p.add_argument("input_csv", help="Input CSV (e.g. devices.csv)")
+    add_target_arg(p)
     add_auth_args(p)
     add_timeout_args(p, default_timeout=DEFAULT_RPC_TIMEOUT, include_split_timeouts=True)
-    add_verbose_arg(p)
     p.add_argument(
         "--apply-update",
         action="store_true",
@@ -59,7 +66,14 @@ def parse_args() -> argparse.Namespace:
         default=300.0,
         help="Max seconds to wait for reboot + update verification (default: 300.0)",
     )
-    args = p.parse_args()
+    add_verbose_arg(p)
+
+    args = p.parse_args(argv)
+    if args.update_poll_interval <= 0:
+        p.error("--update-poll-interval must be > 0")
+    if args.update_wait_timeout <= 0:
+        p.error("--update-wait-timeout must be > 0")
+
     args.password = resolve_password(args.password)
     return args
 
@@ -96,7 +110,7 @@ async def _wait_until_post_update_checked(
     client: httpx.AsyncClient,
     *,
     ip: str,
-    username: str,
+    name: str,
     password: str | None,
     current_version: str,
     verbose: bool,
@@ -105,7 +119,9 @@ async def _wait_until_post_update_checked(
     poll_interval: float,
     initial_wait: float,
 ) -> tuple[bool, Optional[str], bool, str]:
+    label = format_device_label(ip, name)
     if initial_wait > 0:
+        vlog(verbose, f"{label}: waiting {initial_wait:.1f}s before polling post-update status...")
         await asyncio.sleep(initial_wait)
 
     deadline = time.monotonic() + timeout_seconds
@@ -118,9 +134,9 @@ async def _wait_until_post_update_checked(
         rpc_result = await get_json_with_digest_retry(
             client,
             check_url,
-            username,
             password,
             verbose=verbose,
+            log_request=False,
             device_id=ip,
             use_nonce_reuse_optimization=is_v2_or_newer_firmware(current_version),
             auth_manager=auth_manager,
@@ -134,12 +150,14 @@ async def _wait_until_post_update_checked(
             if isinstance(payload, dict):
                 available = _pick_available_version(payload, current_version)
                 if available is None:
+                    vlog(verbose, f"{label}: post-update check confirmed no remaining stable update")
                     return True, None, auth_required_seen, ""
                 last_available = available
-                last_error = ""
+                last_error = f"stable={available} still reported as available"
             else:
                 last_error = "unexpected JSON response type"
 
+        vlog(verbose, f"{label}: post-update check pending ({last_error}); retrying...")
         await asyncio.sleep(poll_interval)
 
     if last_available is not None:
@@ -152,7 +170,6 @@ async def _wait_until_post_update_checked(
 async def fetch_update_info(
     client: httpx.AsyncClient,
     row: CsvRow,
-    username: str,
     password: str | None,
     verbose: bool = False,
     auth_manager: DigestAuthManager | None = None,
@@ -187,7 +204,6 @@ async def fetch_update_info(
     check_result = await get_json_with_digest_retry(
         client,
         check_url,
-        username,
         password,
         verbose=verbose,
         device_id=ip,
@@ -225,7 +241,6 @@ async def fetch_update_info(
     update_result = await get_json_with_digest_retry(
         client,
         update_url,
-        username,
         password,
         verbose=verbose,
         device_id=ip,
@@ -239,10 +254,13 @@ async def fetch_update_info(
         out["status"] = "update-failed"
         return out
 
+    if auth_manager:
+        auth_manager.reset(ip)
+
     verified, remaining_available, auth_seen, wait_error = await _wait_until_post_update_checked(
         client,
         ip=ip,
-        username=username,
+        name=name,
         password=password,
         current_version=current_version,
         verbose=verbose,
@@ -270,58 +288,85 @@ async def fetch_update_info(
 
 
 def _progress_line(result: UpdateResultRow) -> str:
-    ip = result.get("ip", "")
+    label = format_device_label(result.get("ip"), result.get("name"))
     status = result.get("status", "")
     error = result.get("error", "")
+    current = result.get("current_firmware_version", "")
     available = result.get("available_firmware_version", "")
+
     if error:
-        return f"{ip}: {status} ({error})"
+        return f"{label}: {status} ({error})"
+    if status == "updated":
+        return f"{label}: {status} (was {current})" if current else f"{label}: {status}"
     if available:
-        return f"{ip}: {status} (stable={available})"
-    return f"{ip}: {status}"
+        if current:
+            return f"{label}: {status} ({current} -> {available})"
+        return f"{label}: {status} (stable={available})"
+    if current:
+        return f"{label}: {status} (fw={current})"
+    return f"{label}: {status}"
 
 
 async def main() -> None:
     args = parse_args()
 
-    _, rows = read_csv_rows(args.input_csv)
-    if not rows:
-        print(f"No devices found in {args.input_csv}", file=sys.stderr)
-        return
-
     timeout = build_timeout(args.timeout, connect=args.connect_timeout, read=args.read_timeout)
-    auth_manager = DigestAuthManager(args.username, args.password) if args.password else None
+    auth_manager = DigestAuthManager(args.password) if args.password else None
 
     semaphore = asyncio.Semaphore(DEFAULT_RPC_CONCURRENCY)
 
-    async def run_row(row: CsvRow) -> UpdateResultRow:
-        async with semaphore:
-            return await fetch_update_info(
-                client,
-                row,
-                args.username,
-                args.password,
-                args.verbose,
-                auth_manager,
-                args.apply_update,
-                args.update_initial_wait,
-                args.update_poll_interval,
-                args.update_wait_timeout,
-            )
-
-    results: list[UpdateResultRow] = []
     async with httpx.AsyncClient(timeout=timeout) as client:
-        tasks = [asyncio.create_task(run_row(row)) for row in rows]
+        try:
+            _, rows, _ = await load_target_devices(
+                args.target,
+                client,
+                password=args.password,
+                verbose=args.verbose,
+                auth_manager=auth_manager,
+            )
+        except TargetResolutionError as e:
+            print_error(str(e))
+            sys.exit(1)
+
+        if not rows:
+            write_stdout_csv([], fieldnames=UPDATE_OUTPUT_HEADERS)
+            print_status(f"No devices found in {args.target}")
+            return
+
+        async def run_indexed(idx: int, row: CsvRow) -> tuple[int, UpdateResultRow]:
+            async with semaphore:
+                res = await fetch_update_info(
+                    client,
+                    row,
+                    args.password,
+                    args.verbose,
+                    auth_manager,
+                    args.apply_update,
+                    args.update_initial_wait,
+                    args.update_poll_interval,
+                    args.update_wait_timeout,
+                )
+                return idx, res
+
+        indexed_results: list[tuple[int, UpdateResultRow]] = []
+        tasks = [asyncio.create_task(run_indexed(idx, row)) for idx, row in enumerate(rows)]
         total = len(tasks)
         completed = 0
 
         for done in asyncio.as_completed(tasks):
-            result = await done
-            results.append(result)
+            idx, result = await done
+            indexed_results.append((idx, result))
             completed += 1
-            print(f"[{completed}/{total}] {_progress_line(result)}", file=sys.stderr, flush=True)
+            print_status(f"[{completed}/{total}] {_progress_line(result)}")
 
-    errors = [r for r in results if r.get("error")]
+    indexed_results.sort(key=lambda item: item[0])
+    results = [res for _, res in indexed_results]
+
+    errors = [
+        (r.get("ip"), r.get("name"), str(r["error"]))
+        for r in results
+        if r.get("error")
+    ]
     updates = [r for r in results if not r.get("error") and not r.get("up_to_date")]
 
     output_rows = [
@@ -334,14 +379,25 @@ async def main() -> None:
         }
         for r in updates
     ]
-    if output_rows:
-        write_stdout_csv(output_rows, fieldnames=UPDATE_OUTPUT_HEADERS)
+    write_stdout_csv(output_rows, fieldnames=UPDATE_OUTPUT_HEADERS)
 
-    if errors:
-        print(f"Encountered errors for {len(errors)} device(s):", file=sys.stderr)
-        for r in errors:
-            ip = r.get("ip") or "(missing ip)"
-            print(f"  {ip}: {r.get('error')}", file=sys.stderr)
+    if args.apply_update:
+        updated_count = sum(1 for r in results if r.get("update_applied"))
+        already_current = sum(
+            1 for r in results if not r.get("error") and r.get("up_to_date") and not r.get("update_applied")
+        )
+        print_status(
+            f"Checked {len(results)} device(s): {updated_count} updated, "
+            f"{already_current} up-to-date, {len(updates)} remaining, {len(errors)} error(s)"
+        )
+    else:
+        up_to_date_count = sum(1 for r in results if not r.get("error") and r.get("up_to_date"))
+        print_status(
+            f"Checked {len(results)} device(s): {up_to_date_count} up-to-date, "
+            f"{len(updates)} update(s) available, {len(errors)} error(s)"
+        )
+
+    print_device_errors(errors)
 
 
 if __name__ == "__main__":

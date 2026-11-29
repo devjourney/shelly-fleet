@@ -6,32 +6,45 @@ import sys
 import httpx
 
 from common.async_utils import gather_limited
-from common.cli import add_auth_args, add_timeout_args, add_verbose_arg, resolve_password
+from common.cli import (
+    add_auth_args,
+    add_target_arg,
+    add_timeout_args,
+    add_verbose_arg,
+    resolve_password,
+)
 from common.constants import DEFAULT_RPC_CONCURRENCY, DEFAULT_RPC_TIMEOUT, RPC_GET_STATUS_PATH
-from common.csvio import read_csv_rows, write_csv_rows
+from common.csvio import write_csv_rows, write_stdout_csv
 from common.json_utils import flatten_json
+from common.output import format_device_label, print_device_errors, print_error, print_status, vlog
 from common.rpc import (
     DigestAuthManager,
     build_timeout,
     get_json_with_digest_retry,
     is_v2_or_newer_firmware,
 )
+from common.targets import TargetResolutionError, load_target_devices
 from common.types import CsvRow, FlatRow
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
-            "Fetch /rpc/Shelly.GetStatus from devices listed in a CSV file "
-            "(such as output from scan-subnet.py) and write flattened results to CSV."
+            "Fetch /rpc/Shelly.GetStatus from a device CSV file or a single device "
+            "(IP address or device name) and write flattened results as CSV."
         )
     )
-    p.add_argument("input_csv", help="Input CSV (e.g. devices.csv)")
-    p.add_argument("output_csv", help="Output CSV file")
+    add_target_arg(p)
+    p.add_argument(
+        "output_csv",
+        nargs="?",
+        default=None,
+        help="Output CSV file (writes to stdout if omitted)",
+    )
     add_auth_args(p)
-    add_timeout_args(p, default_timeout=DEFAULT_RPC_TIMEOUT)
+    add_timeout_args(p, default_timeout=DEFAULT_RPC_TIMEOUT, include_split_timeouts=True)
     add_verbose_arg(p)
-    args = p.parse_args()
+    args = p.parse_args(argv)
     args.password = resolve_password(args.password)
     return args
 
@@ -39,24 +52,22 @@ def parse_args() -> argparse.Namespace:
 async def fetch_status(
     client: httpx.AsyncClient,
     row: CsvRow,
-    username: str,
     password: str | None,
     verbose: bool = False,
     auth_manager: DigestAuthManager | None = None,
-) -> FlatRow:
+) -> tuple[FlatRow, bool]:
     out: FlatRow = dict(row)
 
     ip = (row.get("ip") or "").strip()
     if not ip:
         out["error"] = "missing ip"
-        return out
+        return out, False
 
     url = f"http://{ip}{RPC_GET_STATUS_PATH}"
 
     rpc_result = await get_json_with_digest_retry(
         client,
         url,
-        username,
         password,
         verbose=verbose,
         device_id=ip,
@@ -66,36 +77,67 @@ async def fetch_status(
 
     if rpc_result.error:
         out["error"] = rpc_result.error
-        return out
+        return out, rpc_result.auth_required
 
     payload = rpc_result.payload
     out.update(flatten_json(payload, "status"))
-    return out
+    return out, rpc_result.auth_required
 
 
 async def main() -> None:
     args = parse_args()
 
-    input_headers, rows = read_csv_rows(args.input_csv)
+    timeout = build_timeout(args.timeout, connect=args.connect_timeout, read=args.read_timeout)
+    auth_manager = DigestAuthManager(args.password) if args.password else None
 
-    if not rows:
-        write_csv_rows(args.output_csv, [], fieldnames=input_headers + ["error"])
-        print(f"No devices found in {args.input_csv}; wrote empty {args.output_csv}", file=sys.stderr)
-        return
-
-    timeout = build_timeout(args.timeout)
-    auth_manager = DigestAuthManager(args.username, args.password) if args.password else None
     async with httpx.AsyncClient(timeout=timeout) as client:
-        results = await gather_limited(
-            rows,
-            lambda row: fetch_status(
+        try:
+            input_headers, rows, _ = await load_target_devices(
+                args.target,
+                client,
+                password=args.password,
+                verbose=args.verbose,
+                auth_manager=auth_manager,
+            )
+        except TargetResolutionError as e:
+            print_error(str(e))
+            sys.exit(1)
+
+        if not rows:
+            empty_headers = input_headers + (["error"] if "error" not in input_headers else [])
+            if args.output_csv:
+                write_csv_rows(args.output_csv, [], fieldnames=empty_headers)
+                print_status(f"No devices found in {args.target}; wrote empty {args.output_csv}")
+            else:
+                write_stdout_csv([], fieldnames=empty_headers)
+                print_status(f"No devices found in {args.target}")
+            return
+
+        total = len(rows)
+
+        async def run_one(idx_row: tuple[int, CsvRow]) -> FlatRow:
+            idx, row = idx_row
+            result, auth_req = await fetch_status(
                 client,
                 row,
-                args.username,
                 args.password,
                 args.verbose,
                 auth_manager,
-            ),
+            )
+            label = format_device_label(result.get("ip"), result.get("name"))
+            if result.get("error"):
+                vlog(args.verbose, f"[{idx}/{total}] {label}: error ({result['error']})")
+            else:
+                status_keys = sum(1 for k in result if k.startswith("status."))
+                vlog(
+                    args.verbose,
+                    f"[{idx}/{total}] {label}: ok ({status_keys} status fields, auth_required={auth_req})",
+                )
+            return result
+
+        results = await gather_limited(
+            list(enumerate(rows, start=1)),
+            run_one,
             limit=DEFAULT_RPC_CONCURRENCY,
         )
 
@@ -107,10 +149,20 @@ async def main() -> None:
     extra_headers = sorted(k for k in all_keys if k not in base_headers)
     headers = base_headers + extra_headers
 
-    write_csv_rows(args.output_csv, results, fieldnames=headers)
+    if args.output_csv:
+        write_csv_rows(args.output_csv, results, fieldnames=headers)
+    else:
+        write_stdout_csv(results, fieldnames=headers)
 
-    ok = sum(1 for r in results if not r.get("error"))
-    print(f"Wrote {len(results)} rows to {args.output_csv} ({ok} successful)", file=sys.stderr)
+    errors = [
+        (r.get("ip"), r.get("name"), str(r["error"]))
+        for r in results
+        if r.get("error")
+    ]
+    ok = len(results) - len(errors)
+    dest = f"; wrote {args.output_csv}" if args.output_csv else ""
+    print_status(f"Checked {len(results)} device(s): {ok} ok, {len(errors)} error(s){dest}")
+    print_device_errors(errors)
 
 
 if __name__ == "__main__":

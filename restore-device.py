@@ -10,12 +10,11 @@ import re
 import sys
 import time
 from typing import Any
-from urllib.parse import urlparse
 import zipfile
 
 import httpx
 
-from common.cli import add_auth_args, add_timeout_args, add_verbose_arg, resolve_password
+from common.cli import add_auth_args, add_device_arg, add_timeout_args, add_verbose_arg, resolve_password
 from common.constants import (
     DEFAULT_BACKUP_CHUNK_SIZE,
     DEFAULT_BACKUP_INITIAL_WAIT,
@@ -27,16 +26,20 @@ from common.constants import (
     RPC_SYS_GET_STATUS_PATH,
     RPC_SYS_RESTORE_BACKUP_PATH,
     RPC_SYS_UPLOAD_BACKUP_PATH,
+    SHELLY_AUTH_USER,
     SHELLY_DISCOVERY_PATH,
 )
+from common.output import format_device_label, print_error, print_status, vlog
 from common.rpc import (
     DigestAuthManager,
     RpcCallResult,
     build_timeout,
+    extract_rpc_error_detail,
     get_json_with_digest_retry,
     is_v2_or_newer_firmware,
     post_json_with_digest_retry,
 )
+from common.targets import TargetResolutionError, resolve_single_device_host
 
 
 class RestoreError(RuntimeError):
@@ -56,17 +59,14 @@ class LocalBackupBundle:
     source_auth_ha1: str | None = None
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
             "Validate, upload, and restore a Shelly Gen2+ backup .zip archive to a target "
             "device using Sys.UploadBackup and Sys.RestoreBackup."
         )
     )
-    p.add_argument(
-        "host",
-        help="IP address or *.local mDNS hostname of the target Shelly device (e.g. 192.168.1.50 or shelly.local)",
-    )
+    add_device_arg(p, target_word="target Shelly")
     p.add_argument(
         "backup_zip",
         help="Path to the backup .zip archive to restore (key file <backup_zip>.key is inferred when encrypted)",
@@ -99,7 +99,7 @@ def parse_args() -> argparse.Namespace:
     )
     add_verbose_arg(p)
 
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if args.chunk_size <= 0:
         p.error("--chunk-size must be a positive integer")
     if args.reboot_poll_interval <= 0:
@@ -108,37 +108,8 @@ def parse_args() -> argparse.Namespace:
         p.error("--reboot-wait-timeout must be > 0")
 
     args.password = resolve_password(args.password)
+    args.host = args.target
     return args
-
-
-def _normalize_host(raw_host: str) -> str:
-    value = raw_host.strip()
-    if "://" in value:
-        parsed = urlparse(value)
-        if parsed.netloc:
-            value = parsed.netloc
-    value = value.rstrip("/")
-    if not value:
-        raise RestoreError("Device host/IP cannot be empty")
-    return value
-
-
-def _extract_rpc_error_detail(result: RpcCallResult) -> str:
-    base = result.error or "unknown RPC error"
-    if not result.response_text:
-        return base
-    try:
-        body = json.loads(result.response_text)
-    except ValueError:
-        return base
-    if isinstance(body, dict):
-        msg = body.get("message")
-        code = body.get("code")
-        if isinstance(msg, str) and msg.strip():
-            if code is not None:
-                return f"{base} (code={code}: {msg.strip()})"
-            return f"{base} ({msg.strip()})"
-    return base
 
 
 def infer_key_file_path(zip_path: Path) -> Path:
@@ -227,10 +198,7 @@ def inspect_local_backup(zip_path: Path) -> LocalBackupBundle:
                 f"Backup archive '{zip_path}' is encrypted, but key file '{key_path}' is empty"
             )
     elif key_path.exists():
-        print(
-            f"Note: Backup '{zip_path}' is unencrypted; ignoring existing '{key_path}'",
-            file=sys.stderr,
-        )
+        print_status(f"Note: Backup '{zip_path}' is unencrypted; ignoring existing '{key_path}'")
 
     return LocalBackupBundle(
         zip_path=zip_path,
@@ -296,17 +264,15 @@ def verify_backup_compatibility(
                 "Update the target device firmware before restoring."
             )
         if stage == "pre-upload" and target_ver_tuple > backup_ver_tuple:
-            print(
+            print_status(
                 f"Note: Backup firmware version ({backup_fw}) is older than target firmware ({target_fw}); "
-                "continuing with compatible forward restore.",
-                file=sys.stderr,
+                "continuing with compatible forward restore."
             )
 
 
 async def _fetch_target_shelly_info(
     client: httpx.AsyncClient,
     host: str,
-    username: str,
     password: str | None,
     *,
     verbose: bool,
@@ -316,14 +282,13 @@ async def _fetch_target_shelly_info(
     res = await get_json_with_digest_retry(
         client,
         url,
-        username,
         password,
         verbose=verbose,
         device_id=host,
         auth_manager=auth_manager,
     )
     if res.error:
-        raise RestoreError(f"Failed to query {url}: {_extract_rpc_error_detail(res)}")
+        raise RestoreError(f"Failed to query {url}: {extract_rpc_error_detail(res)}")
     if not isinstance(res.payload, dict):
         raise RestoreError(f"Unexpected response from {url}")
     return res.payload
@@ -335,7 +300,6 @@ async def _upload_backup_archive(
     host: str,
     archive_bytes: bytes,
     chunk_size: int,
-    username: str,
     password: str | None,
     verbose: bool,
     use_nonce_opt: bool,
@@ -363,9 +327,9 @@ async def _upload_backup_archive(
                 client,
                 url,
                 payload,
-                username,
                 password,
                 verbose=verbose,
+                log_request=False,
                 device_id=host,
                 use_nonce_reuse_optimization=use_nonce_opt,
                 auth_manager=auth_manager,
@@ -373,21 +337,20 @@ async def _upload_backup_archive(
             if res.error:
                 if res.status_code == 404:
                     raise RestoreError(
-                        f"Sys.UploadBackup is not supported on target device: {_extract_rpc_error_detail(res)}"
+                        f"Sys.UploadBackup is not supported on target device: {extract_rpc_error_detail(res)}"
                     )
                 if res.status_code in {400, 401, 403, 412}:
                     raise RestoreError(
-                        f"Sys.UploadBackup rejected at offset={offset}: {_extract_rpc_error_detail(res)}"
+                        f"Sys.UploadBackup rejected at offset={offset}: {extract_rpc_error_detail(res)}"
                     )
                 transient_failure = res
                 break
 
-            if verbose:
-                print(
-                    f"Uploaded chunk: {len(raw_chunk)} bytes (offset={offset}, "
-                    f"sent={next_offset}/{total_len}, final={is_final})",
-                    file=sys.stderr,
-                )
+            vlog(
+                verbose,
+                f"Uploaded chunk: {len(raw_chunk)} bytes (offset={offset}, "
+                f"sent={next_offset}/{total_len}, final={is_final})",
+            )
 
             if is_final:
                 if not isinstance(res.payload, dict) or not isinstance(res.payload.get("manifest"), dict):
@@ -400,15 +363,14 @@ async def _upload_backup_archive(
 
         assert transient_failure is not None
         if session_attempt < max_session_attempts:
-            print(
-                f"Upload interrupted ({_extract_rpc_error_detail(transient_failure)}); "
-                "restarting Sys.UploadBackup session from offset=0...",
-                file=sys.stderr,
+            print_status(
+                f"Upload interrupted ({extract_rpc_error_detail(transient_failure)}); "
+                "restarting Sys.UploadBackup session from offset=0..."
             )
             await asyncio.sleep(2.0)
         else:
             raise RestoreError(
-                f"Sys.UploadBackup failed: {_extract_rpc_error_detail(transient_failure)}"
+                f"Sys.UploadBackup failed: {extract_rpc_error_detail(transient_failure)}"
             )
 
     raise RestoreError("Sys.UploadBackup failed unexpectedly")
@@ -418,7 +380,6 @@ async def _wait_for_post_restore_online(
     client: httpx.AsyncClient,
     *,
     host: str,
-    username: str,
     password: str | None,
     verbose: bool,
     use_nonce_opt: bool,
@@ -429,8 +390,7 @@ async def _wait_for_post_restore_online(
     wait_timeout: float,
 ) -> dict[str, Any]:
     if initial_wait > 0:
-        if verbose:
-            print(f"Waiting {initial_wait:.1f}s for device to wipe, restore, and reboot...", file=sys.stderr)
+        vlog(verbose, f"Waiting {initial_wait:.1f}s for device to wipe, restore, and reboot...")
         await asyncio.sleep(initial_wait)
 
     deadline = time.monotonic() + wait_timeout
@@ -442,25 +402,24 @@ async def _wait_for_post_restore_online(
         shelly_res = await get_json_with_digest_retry(
             client,
             shelly_url,
-            username,
             password,
             verbose=verbose,
+            log_request=False,
             device_id=host,
             auth_manager=auth_manager,
         )
         if shelly_res.error or not isinstance(shelly_res.payload, dict):
-            last_error = _extract_rpc_error_detail(shelly_res) if shelly_res.error else "invalid /shelly response"
-            if verbose:
-                print(f"Device not back online yet ({last_error}); retrying...", file=sys.stderr)
+            last_error = extract_rpc_error_detail(shelly_res) if shelly_res.error else "invalid /shelly response"
+            vlog(verbose, f"Device not back online yet ({last_error}); retrying...")
             await asyncio.sleep(poll_interval)
             continue
 
         status_res = await get_json_with_digest_retry(
             client,
             status_url,
-            username,
             password,
             verbose=verbose,
+            log_request=False,
             device_id=host,
             use_nonce_reuse_optimization=use_nonce_opt,
             auth_manager=auth_manager,
@@ -469,15 +428,13 @@ async def _wait_for_post_restore_online(
             # If the restored backup has a different password than the pre-restore device,
             # /shelly is still accessible (unauthenticated) while Sys.GetStatus returns 401.
             if status_res.status_code == 401:
-                print(
-                    "Note: Device is back online, but restored credentials differ from supplied password.",
-                    file=sys.stderr,
+                print_status(
+                    "Note: Device is back online, but restored credentials differ from supplied password."
                 )
                 return shelly_res.payload
 
-            last_error = _extract_rpc_error_detail(status_res)
-            if verbose:
-                print(f"Sys.GetStatus not ready yet ({last_error}); retrying...", file=sys.stderr)
+            last_error = extract_rpc_error_detail(status_res)
+            vlog(verbose, f"Sys.GetStatus not ready yet ({last_error}); retrying...")
             await asyncio.sleep(poll_interval)
             continue
 
@@ -490,8 +447,7 @@ async def _wait_for_post_restore_online(
             and uptime >= prev_uptime
         ):
             last_error = f"device uptime ({uptime}s) has not reset from pre-restore ({prev_uptime}s) yet"
-            if verbose:
-                print(f"{last_error}; retrying...", file=sys.stderr)
+            vlog(verbose, f"{last_error}; retrying...")
             await asyncio.sleep(poll_interval)
             continue
 
@@ -506,7 +462,6 @@ async def _reconcile_post_restore_auth_domain(
     *,
     host: str,
     post_info: dict[str, Any],
-    username: str,
     password: str | None,
     verbose: bool,
     use_nonce_opt: bool,
@@ -519,10 +474,9 @@ async def _reconcile_post_restore_auth_domain(
     if not auth_en or not device_id or not auth_domain or auth_domain == device_id:
         return post_info, False
 
-    print(
+    print_status(
         f"Detected cross-device auth_domain mismatch (auth_domain='{auth_domain}' != id='{device_id}'); "
-        "re-keying authentication realm via Shelly.SetAuth...",
-        file=sys.stderr,
+        "re-keying authentication realm via Shelly.SetAuth..."
     )
 
     if not password:
@@ -532,12 +486,11 @@ async def _reconcile_post_restore_auth_domain(
         )
 
     # Shelly.SetAuth requires user='admin' and realm=<target device id>
-    ha1 = hashlib.sha256(f"admin:{device_id}:{password}".encode("utf-8")).hexdigest()
+    ha1 = hashlib.sha256(f"{SHELLY_AUTH_USER}:{device_id}:{password}".encode("utf-8")).hexdigest()
     set_auth_res = await post_json_with_digest_retry(
         client,
         f"http://{host}{RPC_SHELLY_SET_AUTH_PATH}",
-        {"user": "admin", "realm": device_id, "ha1": ha1},
-        username,
+        {"user": SHELLY_AUTH_USER, "realm": device_id, "ha1": ha1},
         password,
         verbose=verbose,
         device_id=host,
@@ -550,7 +503,9 @@ async def _reconcile_post_restore_auth_domain(
                 f"Restored backup has auth_domain='{auth_domain}' != id='{device_id}', and "
                 "supplied --password / SHELLY_PWD was rejected when calling Shelly.SetAuth"
             )
-        raise RestoreError(f"Shelly.SetAuth failed while updating auth_domain: {_extract_rpc_error_detail(set_auth_res)}")
+        raise RestoreError(
+            f"Shelly.SetAuth failed while updating auth_domain: {extract_rpc_error_detail(set_auth_res)}"
+        )
 
     if auth_manager:
         auth_manager.reset(host)
@@ -558,7 +513,6 @@ async def _reconcile_post_restore_auth_domain(
     refreshed_info = await _fetch_target_shelly_info(
         client,
         host,
-        username,
         password,
         verbose=verbose,
         auth_manager=auth_manager,
@@ -573,7 +527,6 @@ async def _reconcile_post_restore_auth_domain(
     verify_res = await get_json_with_digest_retry(
         client,
         f"http://{host}{RPC_SYS_GET_STATUS_PATH}",
-        username,
         password,
         verbose=verbose,
         device_id=host,
@@ -582,15 +535,15 @@ async def _reconcile_post_restore_auth_domain(
     )
     if verify_res.error:
         raise RestoreError(
-            f"Failed to verify authenticated RPC access after Shelly.SetAuth: {_extract_rpc_error_detail(verify_res)}"
+            f"Failed to verify authenticated RPC access after Shelly.SetAuth: {extract_rpc_error_detail(verify_res)}"
         )
 
-    print(f"Updated auth_domain to match target device id '{device_id}'", file=sys.stderr)
+    print_status(f"Updated auth_domain to match target device id '{device_id}'")
     return refreshed_info, True
 
 
 async def restore_device(args: argparse.Namespace) -> dict[str, Any]:
-    host = _normalize_host(args.host)
+    raw_target = getattr(args, "target", None) or getattr(args, "host", "")
     zip_path = Path(args.backup_zip)
 
     # 1) Local archive + inferred key file validation before touching the network
@@ -601,22 +554,26 @@ async def restore_device(args: argparse.Namespace) -> dict[str, Any]:
     manifest_fw = str(bundle.manifest.get("fw_ver") or "unknown").strip()
 
     enc_desc = f"encrypted (key: {bundle.key_path})" if bundle.encrypted else "unencrypted"
-    print(
+    print_status(
         f"Validated local backup '{bundle.zip_path}' ({len(bundle.archive_bytes)} bytes, {enc_desc}; "
-        f"source name='{manifest_name}', model={manifest_model}, app={manifest_app}, fw={manifest_fw})",
-        file=sys.stderr,
+        f"source name='{manifest_name}', model={manifest_model}, app={manifest_app}, fw={manifest_fw})"
     )
 
+    try:
+        resolved = await resolve_single_device_host(raw_target, verbose=args.verbose)
+    except TargetResolutionError as e:
+        raise RestoreError(str(e)) from e
+
+    host = resolved.connect_host
     timeout = build_timeout(args.timeout, connect=args.connect_timeout, read=args.read_timeout)
-    auth_manager = DigestAuthManager(args.username, args.password) if args.password else None
+    auth_manager = DigestAuthManager(args.password) if args.password else None
 
     async with httpx.AsyncClient(timeout=timeout) as client:
         # 2) Query target device and verify hardware/app/firmware compatibility
-        print(f"Connecting to target device {host}...", file=sys.stderr)
+        print_status(f"Connecting to target device {host}...")
         target_info = await _fetch_target_shelly_info(
             client,
             host,
-            args.username,
             args.password,
             verbose=args.verbose,
             auth_manager=auth_manager,
@@ -642,7 +599,7 @@ async def restore_device(args: argparse.Namespace) -> dict[str, Any]:
                 and bundle.source_auth_realm != target_id
             ):
                 expected_source_ha1 = hashlib.sha256(
-                    f"admin:{bundle.source_auth_realm}:{args.password}".encode("utf-8")
+                    f"{SHELLY_AUTH_USER}:{bundle.source_auth_realm}:{args.password}".encode("utf-8")
                 ).hexdigest()
                 if expected_source_ha1.lower() != bundle.source_auth_ha1.lower():
                     raise RestoreError(
@@ -651,17 +608,15 @@ async def restore_device(args: argparse.Namespace) -> dict[str, Any]:
                         "authentication credentials; aborting to prevent Web UI lockout"
                     )
 
-        print(
-            f"Target device '{target_name_before}' is compatible "
-            f"(model={target_info.get('model')}, app={target_info.get('app')}, fw={target_version})",
-            file=sys.stderr,
+        print_status(
+            f"Target device {format_device_label(host, target_name_before)} is compatible "
+            f"(model={target_info.get('model')}, app={target_info.get('app')}, fw={target_version})"
         )
 
         # 3) Verify authentication and capture pre-restore uptime
         pre_status_res = await get_json_with_digest_retry(
             client,
             f"http://{host}{RPC_SYS_GET_STATUS_PATH}",
-            args.username,
             args.password,
             verbose=args.verbose,
             device_id=host,
@@ -669,18 +624,17 @@ async def restore_device(args: argparse.Namespace) -> dict[str, Any]:
             auth_manager=auth_manager,
         )
         if pre_status_res.error:
-            raise RestoreError(f"Sys.GetStatus failed: {_extract_rpc_error_detail(pre_status_res)}")
+            raise RestoreError(f"Sys.GetStatus failed: {extract_rpc_error_detail(pre_status_res)}")
         pre_status = pre_status_res.payload if isinstance(pre_status_res.payload, dict) else {}
         prev_uptime = pre_status.get("uptime")
 
         # 4) Upload backup archive in chunks via Sys.UploadBackup
-        print(f"Uploading backup archive via Sys.UploadBackup ({len(bundle.archive_bytes)} bytes)...", file=sys.stderr)
+        print_status(f"Uploading backup archive via Sys.UploadBackup ({len(bundle.archive_bytes)} bytes)...")
         uploaded_manifest = await _upload_backup_archive(
             client,
             host=host,
             archive_bytes=bundle.archive_bytes,
             chunk_size=args.chunk_size,
-            username=args.username,
             password=args.password,
             verbose=args.verbose,
             use_nonce_opt=use_nonce_opt,
@@ -700,12 +654,11 @@ async def restore_device(args: argparse.Namespace) -> dict[str, Any]:
         if server_requires_key or bundle.encrypted:
             restore_params["key"] = bundle.decryption_key
 
-        print("Triggering Sys.RestoreBackup (device will reboot immediately)...", file=sys.stderr)
+        print_status("Triggering Sys.RestoreBackup (device will reboot immediately)...")
         restore_res = await post_json_with_digest_retry(
             client,
             f"http://{host}{RPC_SYS_RESTORE_BACKUP_PATH}",
             restore_params,
-            args.username,
             args.password,
             verbose=args.verbose,
             device_id=host,
@@ -718,23 +671,21 @@ async def restore_device(args: argparse.Namespace) -> dict[str, Any]:
             if restore_res.status_code is None and isinstance(
                 restore_res.exception, (httpx.RemoteProtocolError, httpx.ReadError)
             ):
-                if args.verbose:
-                    print(
-                        "Connection closed by device during Sys.RestoreBackup (expected immediate reboot).",
-                        file=sys.stderr,
-                    )
+                vlog(
+                    args.verbose,
+                    "Connection closed by device during Sys.RestoreBackup (expected immediate reboot).",
+                )
             else:
-                raise RestoreError(f"Sys.RestoreBackup failed: {_extract_rpc_error_detail(restore_res)}")
+                raise RestoreError(f"Sys.RestoreBackup failed: {extract_rpc_error_detail(restore_res)}")
 
         if auth_manager:
             auth_manager.reset(host)
 
         # 6) Wait for device reboot and confirm post-restore state
-        print("Waiting for device to complete restoration and come back online...", file=sys.stderr)
+        print_status("Waiting for device to complete restoration and come back online...")
         post_info = await _wait_for_post_restore_online(
             client,
             host=host,
-            username=args.username,
             password=args.password,
             verbose=args.verbose,
             use_nonce_opt=use_nonce_opt,
@@ -750,7 +701,6 @@ async def restore_device(args: argparse.Namespace) -> dict[str, Any]:
             client,
             host=host,
             post_info=post_info,
-            username=args.username,
             password=args.password,
             verbose=args.verbose,
             use_nonce_opt=use_nonce_opt,
@@ -762,7 +712,6 @@ async def restore_device(args: argparse.Namespace) -> dict[str, Any]:
             cfg_res = await get_json_with_digest_retry(
                 client,
                 f"http://{host}{RPC_SYS_GET_CONFIG_PATH}",
-                args.username,
                 args.password,
                 verbose=args.verbose,
                 device_id=host,
@@ -775,10 +724,9 @@ async def restore_device(args: argparse.Namespace) -> dict[str, Any]:
                     restored_name = dev_cfg.get("name")
 
     display_name = restored_name if isinstance(restored_name, str) and restored_name else str(post_info.get("id") or "")
-    print(
-        f"Restore complete on {host}: name='{display_name}', "
-        f"model={post_info.get('model')}, fw={post_info.get('ver')}",
-        file=sys.stderr,
+    print_status(
+        f"Restore complete on {format_device_label(host, display_name)}: "
+        f"model={post_info.get('model')}, fw={post_info.get('ver')}"
     )
     return {
         "host": host,
@@ -795,7 +743,7 @@ async def main() -> None:
     try:
         summary = await restore_device(args)
     except RestoreError as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print_error(str(e))
         sys.exit(1)
 
     print(f"{summary['host']}: restored {summary['backup_zip']} (name={summary['restored_name']!r})")

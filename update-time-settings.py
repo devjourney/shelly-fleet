@@ -10,20 +10,29 @@ from urllib.parse import quote
 import httpx
 
 from common.async_utils import gather_limited
-from common.cli import add_auth_args, add_timeout_args, add_verbose_arg, resolve_password
+from common.cli import (
+    add_auth_args,
+    add_target_arg,
+    add_timeout_args,
+    add_verbose_arg,
+    resolve_password,
+)
 from common.constants import (
     DEFAULT_RPC_CONCURRENCY,
     DEFAULT_RPC_TIMEOUT,
     RPC_SYS_GET_CONFIG_PATH,
     RPC_SYS_SET_CONFIG_PATH,
 )
-from common.csvio import read_csv_rows, write_stdout_csv
+from common.csvio import write_stdout_csv
+from common.json_utils import as_dict
+from common.output import format_device_label, print_device_errors, print_error, print_status, vlog
 from common.rpc import (
     DigestAuthManager,
     build_timeout,
     get_json_with_digest_retry,
     is_v2_or_newer_firmware,
 )
+from common.targets import TargetResolutionError, load_target_devices
 from common.types import CsvRow, FlatRow
 
 OUTPUT_HEADERS = [
@@ -45,14 +54,15 @@ OUTPUT_HEADERS = [
 ]
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
-            "Standardize time settings (timezone, latitude, longitude, SNTP server) "
-            "on devices listed in a CSV using Sys.GetConfig and Sys.SetConfig."
+            "Audit or standardize time settings (timezone, latitude, longitude, SNTP server) "
+            "for a device CSV file or a single device (IP address or device name) "
+            "using Sys.GetConfig and Sys.SetConfig."
         )
     )
-    p.add_argument("input_csv", help="Input CSV (e.g. devices.csv)")
+    add_target_arg(p)
     add_auth_args(p)
     p.add_argument("--tz", default=None, help="IANA timezone name (e.g. America/New_York)")
     p.add_argument("--lat", type=float, default=None, help="Location latitude in degrees (e.g. 40.7128)")
@@ -64,19 +74,15 @@ def parse_args() -> argparse.Namespace:
     )
     add_timeout_args(p, default_timeout=DEFAULT_RPC_TIMEOUT, include_split_timeouts=True)
     add_verbose_arg(p)
-    args = p.parse_args()
+    args = p.parse_args(argv)
     args.password = resolve_password(args.password)
     return args
 
 
-def _as_dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
 def _extract_time_settings(payload: Any) -> dict[str, Any]:
-    d = _as_dict(payload)
-    location = _as_dict(d.get("location"))
-    sntp = _as_dict(d.get("sntp"))
+    d = as_dict(payload)
+    location = as_dict(d.get("location"))
+    sntp = as_dict(d.get("sntp"))
     return {
         "tz": location.get("tz"),
         "lat": location.get("lat"),
@@ -147,7 +153,6 @@ def _settings_differ(before: dict[str, Any], after: dict[str, Any]) -> bool:
 async def update_device_time_settings(
     client: httpx.AsyncClient,
     row: CsvRow,
-    username: str,
     password: str | None,
     verbose: bool,
     auth_manager: DigestAuthManager | None = None,
@@ -189,7 +194,6 @@ async def update_device_time_settings(
     get_before = await get_json_with_digest_retry(
         client,
         get_url,
-        username,
         password,
         verbose=verbose,
         device_id=ip,
@@ -222,7 +226,6 @@ async def update_device_time_settings(
     set_result = await get_json_with_digest_retry(
         client,
         set_url,
-        username,
         password,
         verbose=verbose,
         device_id=ip,
@@ -234,13 +237,12 @@ async def update_device_time_settings(
         out["error"] = f"Sys.SetConfig: {set_result.error}"
         return out
 
-    set_payload = _as_dict(set_result.payload)
+    set_payload = as_dict(set_result.payload)
     out["restart_required"] = bool(set_payload.get("restart_required", False))
 
     get_after = await get_json_with_digest_retry(
         client,
         get_url,
-        username,
         password,
         verbose=verbose,
         device_id=ip,
@@ -261,29 +263,46 @@ async def update_device_time_settings(
 
     remaining_patch = _build_config_patch(after, tz=tz, lat=lat, lon=lon, sntp_server=sntp_server)
     if remaining_patch:
-        out["error"] = f"settings did not match after Sys.SetConfig: {json.dumps(remaining_patch, separators=(',', ':'))}"
+        out["error"] = (
+            f"settings did not match after Sys.SetConfig: "
+            f"{json.dumps(remaining_patch, separators=(',', ':'))}"
+        )
 
     return out
 
 
 async def main() -> None:
     args = parse_args()
-
-    _, rows = read_csv_rows(args.input_csv)
-    if not rows:
-        print(f"No devices found in {args.input_csv}", file=sys.stderr)
-        return
+    is_audit_only = all(v is None for v in (args.tz, args.lat, args.lon, args.sntp_server))
 
     timeout = build_timeout(args.timeout, connect=args.connect_timeout, read=args.read_timeout)
-    auth_manager = DigestAuthManager(args.username, args.password) if args.password else None
+    auth_manager = DigestAuthManager(args.password) if args.password else None
 
     async with httpx.AsyncClient(timeout=timeout) as client:
-        results = await gather_limited(
-            rows,
-            lambda row: update_device_time_settings(
+        try:
+            _, rows, _ = await load_target_devices(
+                args.target,
+                client,
+                password=args.password,
+                verbose=args.verbose,
+                auth_manager=auth_manager,
+            )
+        except TargetResolutionError as e:
+            print_error(str(e))
+            sys.exit(1)
+
+        if not rows:
+            write_stdout_csv([], OUTPUT_HEADERS)
+            print_status(f"No devices found in {args.target}")
+            return
+
+        total = len(rows)
+
+        async def run_one(idx_row: tuple[int, CsvRow]) -> FlatRow:
+            idx, row = idx_row
+            res = await update_device_time_settings(
                 client,
                 row,
-                args.username,
                 args.password,
                 args.verbose,
                 auth_manager,
@@ -291,18 +310,51 @@ async def main() -> None:
                 lat=args.lat,
                 lon=args.lon,
                 sntp_server=args.sntp_server,
-            ),
+            )
+            label = format_device_label(res.get("ip"), res.get("name"))
+            if res.get("error"):
+                vlog(args.verbose, f"[{idx}/{total}] {label}: error ({res['error']})")
+            else:
+                state_word = (
+                    "ok"
+                    if is_audit_only
+                    else ("updated" if res.get("changed") else "unchanged")
+                )
+                vlog(
+                    args.verbose,
+                    f"[{idx}/{total}] {label}: {state_word} "
+                    f"(tz={res['tz_after']!r}, lat={res['lat_after']}, "
+                    f"lon={res['lon_after']}, sntp={res['sntp_server_after']!r})",
+                )
+            return res
+
+        results = await gather_limited(
+            list(enumerate(rows, start=1)),
+            run_one,
             limit=DEFAULT_RPC_CONCURRENCY,
         )
 
     write_stdout_csv(results, OUTPUT_HEADERS)
 
-    errors = [r for r in results if r.get("error")]
-    if errors:
-        print(f"Encountered errors for {len(errors)} device(s):", file=sys.stderr)
-        for r in errors:
-            ip = r.get("ip") or "(missing ip)"
-            print(f"  {ip}: {r.get('error')}", file=sys.stderr)
+    errors = [
+        (r.get("ip"), r.get("name"), str(r["error"]))
+        for r in results
+        if r.get("error")
+    ]
+    if is_audit_only:
+        ok_count = len(results) - len(errors)
+        print_status(f"Checked {len(results)} device(s): {ok_count} ok, {len(errors)} error(s)")
+    else:
+        changed_count = sum(1 for r in results if not r.get("error") and r.get("changed"))
+        unchanged_count = sum(1 for r in results if not r.get("error") and not r.get("changed"))
+        restart_count = sum(1 for r in results if not r.get("error") and r.get("restart_required"))
+        restart_note = f" ({restart_count} restart required)" if restart_count else ""
+        print_status(
+            f"Checked {len(results)} device(s): {changed_count} updated{restart_note}, "
+            f"{unchanged_count} unchanged, {len(errors)} error(s)"
+        )
+
+    print_device_errors(errors)
 
 
 if __name__ == "__main__":
