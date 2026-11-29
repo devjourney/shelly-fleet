@@ -435,6 +435,7 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "check-for-update.py",
             "wifi-report.py",
             "cloud-report.py",
+            "disable-cloud.py",
             "disable-matter.py",
             "update-time-settings.py",
         ):
@@ -606,6 +607,92 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as cm:
             load_script_module("wifi-report.py").parse_args(["192.168.50.63", "--username", "admin"])
         self.assertEqual(cm.exception.code, 2)
+
+    async def test_disable_cloud_reboot_flow_and_unsupported(self) -> None:
+        state = {
+            "cloud_enabled": True,
+            "reboot_called": False,
+            "poll_count": 0,
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            path = request.url.path
+
+            if host == "192.168.50.34":
+                if path == "/rpc/Cloud.GetConfig":
+                    return httpx.Response(200, json={"enable": state["cloud_enabled"]})
+                if path == "/rpc/Sys.GetStatus":
+                    if not state["reboot_called"]:
+                        return httpx.Response(200, json={"uptime": 500, "restart_required": False})
+                    state["poll_count"] += 1
+                    if state["poll_count"] == 1:
+                        return httpx.Response(200, json={"uptime": 502, "restart_required": True})
+                    return httpx.Response(200, json={"uptime": 6, "restart_required": False})
+                if path == "/rpc/Cloud.SetConfig":
+                    state["cloud_enabled"] = False
+                    return httpx.Response(200, json={"restart_required": True})
+                if path == "/rpc/Shelly.Reboot":
+                    state["reboot_called"] = True
+                    return httpx.Response(200, json={})
+
+            if host == "192.168.50.63":
+                if path == "/rpc/Cloud.GetConfig":
+                    return httpx.Response(200, json={"enable": False})
+
+            if host == "192.168.50.99":
+                if path == "/rpc/Cloud.GetConfig":
+                    return httpx.Response(404, text="No handler for Cloud.GetConfig")
+
+            return httpx.Response(500, text="unexpected mock request")
+
+        transport = httpx.MockTransport(handler)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            csv_file.write_text(
+                "ip,name,version\n"
+                "192.168.50.34,Desk Accessories,2.1.0\n"
+                "192.168.50.63,Kettle,2.1.0\n"
+                "192.168.50.99,Legacy Unit,1.0.0\n",
+                encoding="utf-8",
+            )
+            stdout, stderr = await self._run_script_main(
+                "disable-cloud.py",
+                [
+                    str(csv_file),
+                    "--reboot-initial-wait",
+                    "0",
+                    "--reboot-poll-interval",
+                    "0.01",
+                    "-v",
+                ],
+                transport,
+            )
+
+        rows = list(csv.DictReader(io.StringIO(stdout)))
+        self.assertEqual(len(rows), 3)
+
+        self.assertEqual(rows[0]["cloud_enabled_before"], "True")
+        self.assertEqual(rows[0]["cloud_enabled_after"], "False")
+        self.assertEqual(rows[0]["set_called"], "True")
+        self.assertEqual(rows[0]["changed"], "True")
+        self.assertEqual(rows[0]["restart_required"], "True")
+        self.assertEqual(rows[0]["rebooted"], "True")
+        self.assertEqual(rows[0]["error"], "")
+
+        self.assertEqual(rows[1]["cloud_enabled_before"], "False")
+        self.assertEqual(rows[1]["set_called"], "False")
+        self.assertEqual(rows[1]["rebooted"], "False")
+
+        self.assertEqual(rows[2]["error"], "Cloud not supported")
+
+        self.assertTrue(state["reboot_called"])
+        self.assertIn("restart required after Cloud.SetConfig; rebooting device...", stderr)
+        self.assertIn(
+            "Checked 3 device(s): 1 disabled (1 rebooted), 1 already disabled, 1 unsupported, 0 error(s)",
+            stderr,
+        )
+        self.assertNotIn("Encountered errors", stderr)
 
 
 if __name__ == "__main__":
