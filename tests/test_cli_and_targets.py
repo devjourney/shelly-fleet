@@ -169,6 +169,21 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
                             "auth_en": False,
                         },
                     )
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "methods": [
+                                "Shelly.ListMethods",
+                                "Shelly.GetStatus",
+                                "Shelly.CheckForUpdate",
+                                "Wifi.GetConfig",
+                                "Cloud.GetConfig",
+                                "Cloud.GetStatus",
+                                "Sys.GetConfig",
+                            ]
+                        },
+                    )
                 if path == "/rpc/Shelly.GetStatus":
                     return httpx.Response(200, json={"sys": {"uptime": 123}, "wifi": {"sta_ip": "192.168.50.63"}})
                 if path == "/rpc/Shelly.CheckForUpdate":
@@ -186,8 +201,6 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     return httpx.Response(200, json={"enable": True, "server": "shelly-api-eu.shelly.cloud:6022/jrpc"})
                 if path == "/rpc/Cloud.GetStatus":
                     return httpx.Response(200, json={"connected": True})
-                if path == "/rpc/Matter.GetConfig":
-                    return httpx.Response(404, text="No handler for Matter.GetConfig")
                 if path == "/rpc/Sys.GetConfig":
                     return httpx.Response(
                         200,
@@ -209,6 +222,21 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
                             "ver": "2.0.1",
                             "app": "S2PMG3",
                             "auth_en": False,
+                        },
+                    )
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "methods": [
+                                "Shelly.ListMethods",
+                                "Shelly.CheckForUpdate",
+                                "Cloud.GetConfig",
+                                "Cloud.GetStatus",
+                                "Matter.GetConfig",
+                                "Matter.SetConfig",
+                                "Matter.GetStatus",
+                            ]
                         },
                     )
                 if path == "/rpc/Shelly.CheckForUpdate":
@@ -262,7 +290,7 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[verbose] Target '192.168.50.63' is IP literal 192.168.50.63", stderr)
         self.assertIn("[verbose] Identified 192.168.50.63 (Kettle): Gen4 S4SW-001P16EU", stderr)
         self.assertIn("[verbose] [1/1] 192.168.50.63 (Kettle): ap.enable=False", stderr)
-        self.assertIn("Checked 1 device(s): 1 ok (0 AP enabled), 0 error(s)", stderr)
+        self.assertIn("Checked 1 device(s): 1 ok (0 AP enabled), 0 unsupported, 0 error(s)", stderr)
 
     async def test_check_for_update_single_name_and_up_to_date_header(self) -> None:
         transport = self._mock_transport()
@@ -350,7 +378,7 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["name"], "Kettle")
             self.assertIn(
-                "Checked 2 device(s): 2 ok (1 cloud enabled, 1 connected), 0 error(s); wrote 1 enabled row(s)",
+                "Checked 2 device(s): 2 ok (1 cloud enabled, 1 connected), 0 unsupported, 0 error(s); wrote 1 enabled row(s)",
                 stderr,
             )
 
@@ -459,9 +487,9 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             stdout, stderr = await self._run_script_main("wifi-report.py", [str(csv_file)], transport)
             rows = list(csv.DictReader(io.StringIO(stdout)))
             self.assertEqual(len(rows), 2)
-            self.assertIn("Checked 2 device(s): 1 ok (0 AP enabled), 1 error(s)", stderr)
+            self.assertIn("Checked 2 device(s): 1 ok (0 AP enabled), 0 unsupported, 1 error(s)", stderr)
             self.assertIn("Encountered errors for 1 device(s):", stderr)
-            self.assertIn("  192.168.50.99 (Garage Plug): HTTP 500", stderr)
+            self.assertIn("  192.168.50.99 (Garage Plug): Shelly.ListMethods: HTTP 500", stderr)
 
     async def test_backup_and_restore_reject_csv_and_accept_device_name(self) -> None:
         import base64
@@ -497,6 +525,21 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         "ver": "2.0.1",
                         "app": "S2PMG3",
                         "auth_en": False,
+                    },
+                )
+            if path == "/rpc/Shelly.ListMethods":
+                return httpx.Response(
+                    200,
+                    json={
+                        "methods": [
+                            "Shelly.ListMethods",
+                            "Shelly.Reboot",
+                            "Sys.GetStatus",
+                            "Sys.CreateBackup",
+                            "Sys.DownloadBackup",
+                            "Sys.UploadBackup",
+                            "Sys.RestoreBackup",
+                        ]
                     },
                 )
             if path == "/rpc/Sys.GetStatus":
@@ -590,6 +633,8 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     },
                 )
             seen_auth_headers.append(auth_hdr)
+            if request.url.path == "/rpc/Shelly.ListMethods":
+                return httpx.Response(200, json={"methods": ["Shelly.ListMethods", "WiFi.GetConfig"]})
             return httpx.Response(
                 200,
                 json={"ap": {"enable": False}, "sta": {"enable": True, "ssid": "LAN"}, "sta1": {"enable": False}},
@@ -603,8 +648,8 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         rows = list(csv.DictReader(io.StringIO(stdout)))
         self.assertEqual(rows[0]["auth_required"], "True")
-        self.assertEqual(len(seen_auth_headers), 1)
-        self.assertIn('username="admin"', seen_auth_headers[0])
+        self.assertGreaterEqual(len(seen_auth_headers), 1)
+        self.assertTrue(all('username="admin"' in h for h in seen_auth_headers))
 
         # --username flag is no longer accepted
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as cm:
@@ -623,6 +668,11 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             path = request.url.path
 
             if host == "192.168.50.34":
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={"methods": ["Shelly.ListMethods", "Cloud.GetConfig", "Cloud.SetConfig", "Shelly.Reboot", "Sys.GetStatus"]},
+                    )
                 if path == "/rpc/Cloud.GetConfig":
                     return httpx.Response(200, json={"enable": state["cloud_enabled"]})
                 if path == "/rpc/Sys.GetStatus":
@@ -640,12 +690,17 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     return httpx.Response(200, json={})
 
             if host == "192.168.50.63":
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={"methods": ["Shelly.ListMethods", "Cloud.GetConfig", "Cloud.SetConfig"]},
+                    )
                 if path == "/rpc/Cloud.GetConfig":
                     return httpx.Response(200, json={"enable": False})
 
             if host == "192.168.50.99":
-                if path == "/rpc/Cloud.GetConfig":
-                    return httpx.Response(404, text="No handler for Cloud.GetConfig")
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(200, json={"methods": ["Shelly.ListMethods", "Sys.GetConfig"]})
 
             return httpx.Response(500, text="unexpected mock request")
 
@@ -702,18 +757,28 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             host = request.url.host
             path = request.url.path
             if host == "192.168.50.34":
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={"methods": ["Shelly.ListMethods", "Matter.GetConfig", "Matter.GetStatus"]},
+                    )
                 if path == "/rpc/Matter.GetConfig":
                     return httpx.Response(200, json={"enable": True})
                 if path == "/rpc/Matter.GetStatus":
                     return httpx.Response(200, json={"commissionable": True, "num_fabrics": 1})
             if host == "192.168.50.63":
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={"methods": ["Shelly.ListMethods", "Matter.GetConfig", "Matter.GetStatus"]},
+                    )
                 if path == "/rpc/Matter.GetConfig":
                     return httpx.Response(200, json={"enable": False})
                 if path == "/rpc/Matter.GetStatus":
                     return httpx.Response(200, json={"commissionable": False, "num_fabrics": 0})
             if host == "192.168.50.183":
-                if path == "/rpc/Matter.GetConfig":
-                    return httpx.Response(404, text="No handler for Matter.GetConfig")
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(200, json={"methods": ["Shelly.ListMethods", "Sys.GetConfig"]})
             return httpx.Response(500, text="unexpected mock request")
 
         transport = httpx.MockTransport(handler)
@@ -875,6 +940,101 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "Checked 3 device(s): 1 disabled (1 rebooted), 1 already disabled, 1 unsupported, 0 error(s)",
                 dis_err,
             )
+
+    async def test_backup_and_restore_fail_fast_via_list_methods_when_unsupported(self) -> None:
+        import json
+        import zipfile
+
+        def pre20_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/shelly":
+                return httpx.Response(
+                    200,
+                    json={
+                        "name": "Old Plus2PM",
+                        "id": "shellyplus2pm-3c8a1fe86254",
+                        "model": "SNSW-102P16EU",
+                        "gen": 2,
+                        "ver": "1.7.5",
+                        "app": "Plus2PM",
+                        "auth_en": False,
+                    },
+                )
+            if path == "/rpc/Shelly.ListMethods":
+                return httpx.Response(
+                    200,
+                    json={"methods": ["Shelly.ListMethods", "Sys.GetStatus", "Sys.GetConfig"]},
+                )
+            return httpx.Response(500, text="Backup/restore RPCs must not be called when absent from ListMethods")
+
+        transport = httpx.MockTransport(pre20_handler)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaises(SystemExit) as cm_b:
+                await self._run_script_main("backup-device.py", ["192.168.50.183", tmpdir], transport)
+            self.assertEqual(cm_b.exception.code, 1)
+
+            zip_path = Path(tmpdir) / "test.zip"
+            manifest = {
+                "device_name": "Old Plus2PM",
+                "model": "SNSW-102P16EU",
+                "app_name": "Plus2PM",
+                "fw_ver": "1.7.0",
+                "encrypt": False,
+            }
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("manifest.json", json.dumps(manifest))
+                zf.writestr("conf8.json", "{}")
+
+            with self.assertRaises(SystemExit) as cm_r:
+                await self._run_script_main("restore-device.py", ["192.168.50.183", str(zip_path)], transport)
+            self.assertEqual(cm_r.exception.code, 1)
+
+    async def test_check_for_update_and_get_status_use_live_firmware_version_not_stale_csv(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/shelly":
+                return httpx.Response(
+                    200,
+                    json={
+                        "name": "Kevin's Bedside Lamp",
+                        "id": "shelly1minig4-a085e3bf4d78",
+                        "model": "S4SW-001X8EU",
+                        "gen": 4,
+                        "ver": "2.2.0",
+                        "app": "Mini1G4",
+                        "auth_en": True,
+                    },
+                )
+            if path == "/rpc/Shelly.CheckForUpdate":
+                return httpx.Response(200, json={"stable": {"version": "2.3.0"}})
+            if path == "/rpc/Shelly.GetStatus":
+                return httpx.Response(200, json={"sys": {"uptime": 99}})
+            return httpx.Response(500, text="unexpected mock request")
+
+        transport = httpx.MockTransport(handler)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            # CSV contains stale version 2.0.1 and old name
+            csv_file.write_text(
+                "ip,generation,model_or_type,app,id_or_mac,version,auth_enabled,name\n"
+                "192.168.50.120,Gen4,S4SW-001X8EU,Mini1G4,shelly1minig4-a085e3bf4d78,2.0.1,False,Old Lamp Name\n",
+                encoding="utf-8",
+            )
+
+            u_stdout, u_stderr = await self._run_script_main("check-for-update.py", [str(csv_file)], transport)
+            u_rows = list(csv.DictReader(io.StringIO(u_stdout)))
+            self.assertEqual(len(u_rows), 1)
+            self.assertEqual(u_rows[0]["current_firmware_version"], "2.2.0")
+            self.assertEqual(u_rows[0]["available_firmware_version"], "2.3.0")
+            self.assertEqual(u_rows[0]["name"], "Kevin's Bedside Lamp")
+            self.assertIn("192.168.50.120 (Kevin's Bedside Lamp): update-available (2.2.0 -> 2.3.0)", u_stderr)
+            self.assertNotIn("2.0.1", u_stderr)
+
+            s_stdout, _ = await self._run_script_main("get-status.py", [str(csv_file)], transport)
+            s_rows = list(csv.DictReader(io.StringIO(s_stdout)))
+            self.assertEqual(s_rows[0]["version"], "2.2.0")
+            self.assertEqual(s_rows[0]["name"], "Kevin's Bedside Lamp")
+            self.assertEqual(s_rows[0]["auth_enabled"], "True")
 
 
 if __name__ == "__main__":

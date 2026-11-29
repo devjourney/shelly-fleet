@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from dataclasses import dataclass
 import json
 import re
@@ -59,7 +60,10 @@ def _short_text(value: str, limit: int = 180) -> str:
 
 
 def _format_http_error(e: httpx.HTTPError, verbose: bool) -> str:
-    return f"{type(e).__name__}: {e!r}" if verbose else str(e)
+    if verbose:
+        return f"{type(e).__name__}: {e!r}"
+    msg = str(e).strip()
+    return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
 
 
 def _format_http_status_error(response: httpx.Response, verbose: bool) -> str:
@@ -275,11 +279,15 @@ async def fetch_supported_methods(
     ip: str,
     password: str | None,
     *,
+    generation: str | None = None,
     verbose: bool = False,
     use_nonce_reuse_optimization: bool = False,
     auth_manager: DigestAuthManager | None = None,
 ) -> tuple[set[str] | None, bool, str]:
     """Return (supported_methods, auth_required, error) via Shelly.ListMethods."""
+    if generation and generation.strip().lower() == "gen1":
+        return set(), False, ""
+
     res = await get_json_with_digest_retry(
         client,
         f"http://{ip}{RPC_SHELLY_LIST_METHODS_PATH}",
@@ -290,7 +298,7 @@ async def fetch_supported_methods(
         auth_manager=auth_manager,
     )
     if res.error:
-        # Gen1 devices do not implement /rpc/Shelly.ListMethods and return 404.
+        # Fallback if generation was not in CSV and a Gen1 device lacks /rpc/Shelly.ListMethods.
         if res.status_code == 404:
             return set(), res.auth_required, ""
         return None, res.auth_required, f"Shelly.ListMethods: {res.error}"
@@ -300,3 +308,9 @@ async def fetch_supported_methods(
 
     methods = {m for m in res.payload["methods"] if isinstance(m, str)}
     return methods, res.auth_required, ""
+
+
+def has_rpc_method(methods: Iterable[str], method_name: str) -> bool:
+    """Case-insensitive check against Shelly.ListMethods (e.g. 'Wifi.GetConfig' vs 'WiFi.GetConfig')."""
+    target = method_name.lower()
+    return any(m.lower() == target for m in methods)

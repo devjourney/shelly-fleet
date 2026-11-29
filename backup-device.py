@@ -38,7 +38,9 @@ from common.rpc import (
     RpcCallResult,
     build_timeout,
     extract_rpc_error_detail,
+    fetch_supported_methods,
     get_json_with_digest_retry,
+    has_rpc_method,
     is_v2_or_newer_firmware,
 )
 from common.targets import TargetResolutionError, resolve_single_device_host
@@ -472,6 +474,26 @@ async def backup_device(args: argparse.Namespace) -> Path:
             f"(fw={version or 'unknown'})"
         )
 
+        # Verify backup RPC support via Shelly.ListMethods before changing device state
+        methods, _, methods_err = await fetch_supported_methods(
+            client,
+            host,
+            args.password,
+            verbose=args.verbose,
+            use_nonce_reuse_optimization=use_nonce_opt,
+            auth_manager=auth_manager,
+        )
+        if methods_err:
+            raise BackupError(methods_err)
+        assert methods is not None
+        required_backup_methods = ("Sys.CreateBackup", "Sys.DownloadBackup", "Shelly.Reboot")
+        missing_methods = [m for m in required_backup_methods if not has_rpc_method(methods, m)]
+        if missing_methods:
+            raise BackupError(
+                f"Backup RPCs ({', '.join(missing_methods)}) are not supported on this "
+                f"device/firmware (fw={version or 'unknown'}); Shelly firmware 2.0+ is required"
+            )
+
         # Verify auth and record pre-backup Sys.GetStatus before initiating backup/reboot
         pre_status_res = await get_json_with_digest_retry(
             client,
@@ -506,11 +528,6 @@ async def backup_device(args: argparse.Namespace) -> Path:
             auth_manager=auth_manager,
         )
         if create_res.error:
-            if create_res.status_code == 404:
-                raise BackupError(
-                    f"Sys.CreateBackup is not supported on this device/firmware (fw={version or 'unknown'}): "
-                    f"{extract_rpc_error_detail(create_res)}"
-                )
             raise BackupError(f"Sys.CreateBackup failed: {extract_rpc_error_detail(create_res)}")
 
         create_payload = create_res.payload if isinstance(create_res.payload, dict) else {}

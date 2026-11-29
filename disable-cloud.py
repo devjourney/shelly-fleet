@@ -37,7 +37,9 @@ from common.rpc import (
     DigestAuthManager,
     build_timeout,
     extract_rpc_error_detail,
+    fetch_supported_methods,
     get_json_with_digest_retry,
+    has_rpc_method,
     is_v2_or_newer_firmware,
 )
 from common.targets import TargetResolutionError, load_target_devices
@@ -62,9 +64,9 @@ CLOUD_UNSUPPORTED_ERROR = "Cloud not supported"
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
-            "Disable Shelly Cloud for a device CSV file or a single device "
-            "(IP address or device name) using Cloud.GetConfig, Cloud.SetConfig, "
-            "and Shelly.Reboot when a restart is required."
+            "Check Cloud support via /rpc/Shelly.ListMethods and disable Shelly Cloud "
+            "for a device CSV file or a single device (IP address or device name) using "
+            "Cloud.GetConfig, Cloud.SetConfig, and Shelly.Reboot when a restart is required."
         )
     )
     add_target_arg(p)
@@ -118,13 +120,6 @@ def _extract_cloud_enabled(payload: Any) -> Any:
     if isinstance(cloud, dict) and "enable" in cloud:
         return cloud.get("enable")
     return ""
-
-
-def _is_cloud_unsupported_error(status_code: int | None, error_text: str) -> bool:
-    if status_code != 404:
-        return False
-    lowered = error_text.lower()
-    return "no handler for cloud.getconfig" in lowered or lowered.startswith("http 404")
 
 
 def _build_relaxed_reboot_timeout(args: argparse.Namespace) -> httpx.Timeout:
@@ -233,6 +228,7 @@ async def disable_cloud_on_device(
     ip = (row.get("ip") or "").strip()
     name = (row.get("name") or "").strip()
     version = (row.get("version") or "").strip()
+    generation = (row.get("generation") or "").strip()
     label = format_device_label(ip, name)
 
     out: FlatRow = {
@@ -253,6 +249,26 @@ async def disable_cloud_on_device(
         return out
 
     use_nonce_opt = is_v2_or_newer_firmware(version)
+
+    methods, methods_auth_req, methods_error = await fetch_supported_methods(
+        client,
+        ip,
+        password,
+        generation=generation,
+        verbose=verbose,
+        use_nonce_reuse_optimization=use_nonce_opt,
+        auth_manager=auth_manager,
+    )
+    out["auth_required"] = methods_auth_req
+    if methods_error:
+        out["error"] = methods_error
+        return out
+    assert methods is not None
+
+    if not (has_rpc_method(methods, "Cloud.GetConfig") and has_rpc_method(methods, "Cloud.SetConfig")):
+        out["error"] = CLOUD_UNSUPPORTED_ERROR
+        return out
+
     get_url = f"http://{ip}{RPC_CLOUD_GET_CONFIG_PATH}"
 
     get_before = await get_json_with_digest_retry(
@@ -264,11 +280,8 @@ async def disable_cloud_on_device(
         use_nonce_reuse_optimization=use_nonce_opt,
         auth_manager=auth_manager,
     )
-    out["auth_required"] = get_before.auth_required
+    out["auth_required"] = out["auth_required"] or get_before.auth_required
     if get_before.error:
-        if _is_cloud_unsupported_error(get_before.status_code, get_before.error):
-            out["error"] = CLOUD_UNSUPPORTED_ERROR
-            return out
         out["error"] = f"Cloud.GetConfig (before): {get_before.error}"
         return out
 

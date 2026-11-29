@@ -28,6 +28,7 @@ from common.rpc import (
     build_timeout,
     fetch_supported_methods,
     get_json_with_digest_retry,
+    has_rpc_method,
     is_v2_or_newer_firmware,
 )
 from common.targets import TargetResolutionError, load_target_devices
@@ -122,7 +123,7 @@ async def fetch_modbus_report_row(
         return out
     assert methods is not None
 
-    if "Modbus.GetConfig" not in methods:
+    if not has_rpc_method(methods, "Modbus.GetConfig"):
         out["error"] = MODBUS_UNSUPPORTED_ERROR
         return out
 
@@ -147,7 +148,7 @@ async def fetch_modbus_report_row(
         out["modbus.enable"] = config_enabled
 
     status_enabled: Any = None
-    if "Modbus.GetStatus" in methods:
+    if has_rpc_method(methods, "Modbus.GetStatus"):
         status_result = await get_json_with_digest_retry(
             client,
             f"http://{ip}{RPC_MODBUS_GET_STATUS_PATH}",

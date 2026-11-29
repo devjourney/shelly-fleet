@@ -295,6 +295,40 @@ async def resolve_single_device_host(
     )
 
 
+async def probe_live_device_row(
+    client: httpx.AsyncClient,
+    ip: str,
+    *,
+    fallback_row: CsvRow | None = None,
+    password: str | None = None,
+    verbose: bool = False,
+    auth_manager: DigestAuthManager | None = None,
+) -> tuple[CsvRow | None, str]:
+    """Query /shelly on `ip` to obtain live device metadata rather than trusting stale CSV fields."""
+    shelly_url = f"http://{ip}{SHELLY_DISCOVERY_PATH}"
+    res = await get_json_with_digest_retry(
+        client,
+        shelly_url,
+        password,
+        verbose=verbose,
+        device_id=ip,
+        auth_manager=auth_manager,
+    )
+    if res.error:
+        return None, extract_rpc_error_detail(res)
+
+    discovered = parse_shelly_discovery_payload(ip, res.payload)
+    if discovered is None:
+        return None, f"unexpected {SHELLY_DISCOVERY_PATH} payload"
+
+    csv_row = discovered_row_to_csv_row(discovered)
+    if not csv_row["name"] and fallback_row:
+        fallback_name = (fallback_row.get("name") or "").strip()
+        if fallback_name:
+            csv_row["name"] = fallback_name
+    return csv_row, ""
+
+
 async def load_target_devices(
     target: str,
     client: httpx.AsyncClient,

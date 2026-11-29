@@ -39,6 +39,7 @@ from common.rpc import (
     extract_rpc_error_detail,
     fetch_supported_methods,
     get_json_with_digest_retry,
+    has_rpc_method,
     is_v2_or_newer_firmware,
 )
 from common.targets import TargetResolutionError, load_target_devices
@@ -262,7 +263,7 @@ async def disable_modbus_on_device(
         return out
     assert methods is not None
 
-    if "Modbus.GetConfig" not in methods or "Modbus.SetConfig" not in methods:
+    if not (has_rpc_method(methods, "Modbus.GetConfig") and has_rpc_method(methods, "Modbus.SetConfig")):
         out["error"] = MODBUS_UNSUPPORTED_ERROR
         return out
 

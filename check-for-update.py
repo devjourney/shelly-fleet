@@ -29,7 +29,7 @@ from common.rpc import (
     get_json_with_digest_retry,
     is_v2_or_newer_firmware,
 )
-from common.targets import TargetResolutionError, load_target_devices
+from common.targets import TargetResolutionError, load_target_devices, probe_live_device_row
 from common.types import CsvRow, UpdateResultRow
 
 
@@ -177,15 +177,17 @@ async def fetch_update_info(
     update_initial_wait: float = 10.0,
     update_poll_interval: float = 5.0,
     update_wait_timeout: float = 300.0,
+    *,
+    already_probed: bool = False,
 ) -> UpdateResultRow:
     ip = (row.get("ip") or "").strip()
-    name = (row.get("name") or "").strip()
-    current_version = (row.get("version") or "").strip()
+    csv_name = (row.get("name") or "").strip()
 
     out: UpdateResultRow = {
         "ip": ip,
-        "name": name,
-        "current_firmware_version": current_version,
+        "name": csv_name,
+        "previous_firmware_version": "",
+        "current_firmware_version": "",
         "available_firmware_version": "",
         "auth_required": False,
         "error": "",
@@ -196,6 +198,33 @@ async def fetch_update_info(
 
     if not ip:
         out["error"] = "missing ip"
+        out["status"] = "error"
+        return out
+
+    if already_probed:
+        live_row = row
+    else:
+        live_row, probe_err = await probe_live_device_row(
+            client,
+            ip,
+            fallback_row=row,
+            password=password,
+            verbose=verbose,
+            auth_manager=auth_manager,
+        )
+        if live_row is None:
+            out["error"] = probe_err
+            out["status"] = "error"
+            return out
+
+    name = (live_row.get("name") or csv_name).strip()
+    current_version = (live_row.get("version") or "").strip()
+    generation = (live_row.get("generation") or "").strip()
+    out["name"] = name
+    out["current_firmware_version"] = current_version
+
+    if generation.lower() == "gen1":
+        out["error"] = "Shelly.CheckForUpdate not supported on Gen1 devices"
         out["status"] = "error"
         return out
 
@@ -272,6 +301,17 @@ async def fetch_update_info(
 
     out["auth_required"] = out["auth_required"] or auth_seen
     if verified:
+        out["previous_firmware_version"] = current_version
+        post_row, _ = await probe_live_device_row(
+            client,
+            ip,
+            fallback_row=live_row,
+            password=password,
+            verbose=verbose,
+            auth_manager=auth_manager,
+        )
+        if post_row and post_row.get("version"):
+            out["current_firmware_version"] = post_row["version"].strip()
         out["up_to_date"] = True
         out["update_applied"] = True
         out["available_firmware_version"] = ""
@@ -291,13 +331,16 @@ def _progress_line(result: UpdateResultRow) -> str:
     label = format_device_label(result.get("ip"), result.get("name"))
     status = result.get("status", "")
     error = result.get("error", "")
+    previous = result.get("previous_firmware_version", "")
     current = result.get("current_firmware_version", "")
     available = result.get("available_firmware_version", "")
 
     if error:
         return f"{label}: {status} ({error})"
     if status == "updated":
-        return f"{label}: {status} (was {current})" if current else f"{label}: {status}"
+        if previous and current and previous != current:
+            return f"{label}: {status} ({previous} -> {current})"
+        return f"{label}: {status} (fw={current})" if current else f"{label}: {status}"
     if available:
         if current:
             return f"{label}: {status} ({current} -> {available})"
@@ -317,7 +360,7 @@ async def main() -> None:
 
     async with httpx.AsyncClient(timeout=timeout) as client:
         try:
-            _, rows, _ = await load_target_devices(
+            _, rows, is_csv = await load_target_devices(
                 args.target,
                 client,
                 password=args.password,
@@ -345,6 +388,7 @@ async def main() -> None:
                     args.update_initial_wait,
                     args.update_poll_interval,
                     args.update_wait_timeout,
+                    already_probed=not is_csv,
                 )
                 return idx, res
 

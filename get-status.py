@@ -23,7 +23,7 @@ from common.rpc import (
     get_json_with_digest_retry,
     is_v2_or_newer_firmware,
 )
-from common.targets import TargetResolutionError, load_target_devices
+from common.targets import TargetResolutionError, load_target_devices, probe_live_device_row
 from common.types import CsvRow, FlatRow
 
 
@@ -55,6 +55,8 @@ async def fetch_status(
     password: str | None,
     verbose: bool = False,
     auth_manager: DigestAuthManager | None = None,
+    *,
+    already_probed: bool = False,
 ) -> tuple[FlatRow, bool]:
     out: FlatRow = dict(row)
 
@@ -62,6 +64,24 @@ async def fetch_status(
     if not ip:
         out["error"] = "missing ip"
         return out, False
+
+    live_version = (row.get("version") or "").strip()
+    if not already_probed:
+        live_row, probe_err = await probe_live_device_row(
+            client,
+            ip,
+            fallback_row=row,
+            password=password,
+            verbose=verbose,
+            auth_manager=auth_manager,
+        )
+        if live_row is None:
+            out["error"] = probe_err
+            return out, False
+        live_version = live_row.get("version") or ""
+        for k, v in live_row.items():
+            if k in out:
+                out[k] = v
 
     url = f"http://{ip}{RPC_GET_STATUS_PATH}"
 
@@ -71,7 +91,7 @@ async def fetch_status(
         password,
         verbose=verbose,
         device_id=ip,
-        use_nonce_reuse_optimization=is_v2_or_newer_firmware((row.get("version") or "").strip()),
+        use_nonce_reuse_optimization=is_v2_or_newer_firmware(live_version),
         auth_manager=auth_manager,
     )
 
@@ -92,7 +112,7 @@ async def main() -> None:
 
     async with httpx.AsyncClient(timeout=timeout) as client:
         try:
-            input_headers, rows, _ = await load_target_devices(
+            input_headers, rows, is_csv = await load_target_devices(
                 args.target,
                 client,
                 password=args.password,
@@ -123,6 +143,7 @@ async def main() -> None:
                 args.password,
                 args.verbose,
                 auth_manager,
+                already_probed=not is_csv,
             )
             label = format_device_label(result.get("ip"), result.get("name"))
             if result.get("error"):

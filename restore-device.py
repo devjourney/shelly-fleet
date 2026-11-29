@@ -35,7 +35,9 @@ from common.rpc import (
     RpcCallResult,
     build_timeout,
     extract_rpc_error_detail,
+    fetch_supported_methods,
     get_json_with_digest_retry,
+    has_rpc_method,
     is_v2_or_newer_firmware,
     post_json_with_digest_retry,
 )
@@ -335,10 +337,6 @@ async def _upload_backup_archive(
                 auth_manager=auth_manager,
             )
             if res.error:
-                if res.status_code == 404:
-                    raise RestoreError(
-                        f"Sys.UploadBackup is not supported on target device: {extract_rpc_error_detail(res)}"
-                    )
                 if res.status_code in {400, 401, 403, 412}:
                     raise RestoreError(
                         f"Sys.UploadBackup rejected at offset={offset}: {extract_rpc_error_detail(res)}"
@@ -613,7 +611,28 @@ async def restore_device(args: argparse.Namespace) -> dict[str, Any]:
             f"(model={target_info.get('model')}, app={target_info.get('app')}, fw={target_version})"
         )
 
-        # 3) Verify authentication and capture pre-restore uptime
+        # 3) Verify restore RPC support via Shelly.ListMethods and capture pre-restore uptime
+        methods, _, methods_err = await fetch_supported_methods(
+            client,
+            host,
+            args.password,
+            verbose=args.verbose,
+            use_nonce_reuse_optimization=use_nonce_opt,
+            auth_manager=auth_manager,
+        )
+        if methods_err:
+            raise RestoreError(methods_err)
+        assert methods is not None
+        required_restore_methods = ["Sys.UploadBackup", "Sys.RestoreBackup"]
+        if bundle.has_auth and bundle.source_auth_realm and target_id and bundle.source_auth_realm != target_id:
+            required_restore_methods.append("Shelly.SetAuth")
+        missing_methods = [m for m in required_restore_methods if not has_rpc_method(methods, m)]
+        if missing_methods:
+            raise RestoreError(
+                f"Restore RPCs ({', '.join(missing_methods)}) are not supported on target "
+                f"device/firmware (fw={target_version or 'unknown'}); Shelly firmware 2.0+ is required"
+            )
+
         pre_status_res = await get_json_with_digest_retry(
             client,
             f"http://{host}{RPC_SYS_GET_STATUS_PATH}",

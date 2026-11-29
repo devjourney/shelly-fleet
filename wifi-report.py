@@ -20,7 +20,9 @@ from common.output import format_device_label, print_device_errors, print_error,
 from common.rpc import (
     DigestAuthManager,
     build_timeout,
+    fetch_supported_methods,
     get_json_with_digest_retry,
+    has_rpc_method,
     is_v2_or_newer_firmware,
 )
 from common.targets import TargetResolutionError, load_target_devices
@@ -38,12 +40,15 @@ OUTPUT_HEADERS = [
     "error",
 ]
 
+WIFI_UNSUPPORTED_ERROR = "WiFi not supported"
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
-            "Call /rpc/WiFi.GetConfig for a device CSV file or a single device "
-            "(IP address or device name) and output selected WiFi configuration fields as CSV."
+            "Check WiFi support via /rpc/Shelly.ListMethods and call /rpc/WiFi.GetConfig "
+            "for a device CSV file or a single device (IP address or device name), "
+            "outputting selected WiFi configuration fields as CSV."
         )
     )
     add_target_arg(p)
@@ -65,6 +70,7 @@ async def fetch_wifi_report_row(
     ip = (row.get("ip") or "").strip()
     name = (row.get("name") or "").strip()
     version = (row.get("version") or "").strip()
+    generation = (row.get("generation") or "").strip()
 
     out: FlatRow = {
         "ip": ip,
@@ -82,6 +88,27 @@ async def fetch_wifi_report_row(
         out["error"] = "missing ip"
         return out
 
+    use_nonce_opt = is_v2_or_newer_firmware(version)
+
+    methods, methods_auth_req, methods_error = await fetch_supported_methods(
+        client,
+        ip,
+        password,
+        generation=generation,
+        verbose=verbose,
+        use_nonce_reuse_optimization=use_nonce_opt,
+        auth_manager=auth_manager,
+    )
+    out["auth_required"] = methods_auth_req
+    if methods_error:
+        out["error"] = methods_error
+        return out
+    assert methods is not None
+
+    if not has_rpc_method(methods, "WiFi.GetConfig"):
+        out["error"] = WIFI_UNSUPPORTED_ERROR
+        return out
+
     url = f"http://{ip}{RPC_WIFI_GET_CONFIG_PATH}"
     rpc_result = await get_json_with_digest_retry(
         client,
@@ -89,13 +116,13 @@ async def fetch_wifi_report_row(
         password,
         verbose=verbose,
         device_id=ip,
-        use_nonce_reuse_optimization=is_v2_or_newer_firmware(version),
+        use_nonce_reuse_optimization=use_nonce_opt,
         auth_manager=auth_manager,
     )
 
-    out["auth_required"] = rpc_result.auth_required
+    out["auth_required"] = out["auth_required"] or rpc_result.auth_required
     if rpc_result.error:
-        out["error"] = rpc_result.error
+        out["error"] = f"WiFi.GetConfig: {rpc_result.error}"
         return out
 
     payload = as_dict(rpc_result.payload)
@@ -147,8 +174,11 @@ async def main() -> None:
                 auth_manager,
             )
             label = format_device_label(res.get("ip"), res.get("name"))
-            if res.get("error"):
-                vlog(args.verbose, f"[{idx}/{total}] {label}: error ({res['error']})")
+            err = res.get("error")
+            if err == WIFI_UNSUPPORTED_ERROR:
+                vlog(args.verbose, f"[{idx}/{total}] {label}: {WIFI_UNSUPPORTED_ERROR}")
+            elif err:
+                vlog(args.verbose, f"[{idx}/{total}] {label}: error ({err})")
             else:
                 vlog(
                     args.verbose,
@@ -166,17 +196,19 @@ async def main() -> None:
 
     write_stdout_csv(results, OUTPUT_HEADERS)
 
-    errors = [
+    unsupported_count = sum(1 for r in results if r.get("error") == WIFI_UNSUPPORTED_ERROR)
+    real_errors = [
         (r.get("ip"), r.get("name"), str(r["error"]))
         for r in results
-        if r.get("error")
+        if r.get("error") and r.get("error") != WIFI_UNSUPPORTED_ERROR
     ]
-    ok_count = len(results) - len(errors)
+    ok_count = len(results) - unsupported_count - len(real_errors)
     ap_enabled = sum(1 for r in results if not r.get("error") and is_true_like(r.get("ap.enable")))
     print_status(
-        f"Checked {len(results)} device(s): {ok_count} ok ({ap_enabled} AP enabled), {len(errors)} error(s)"
+        f"Checked {len(results)} device(s): {ok_count} ok ({ap_enabled} AP enabled), "
+        f"{unsupported_count} unsupported, {len(real_errors)} error(s)"
     )
-    print_device_errors(errors)
+    print_device_errors(real_errors)
 
 
 if __name__ == "__main__":

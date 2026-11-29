@@ -18,6 +18,7 @@ class DiscoveredDeviceRow(TypedDict):
 class UpdateResultRow(TypedDict, total=False):
     ip: str
     name: str
+    previous_firmware_version: str
     current_firmware_version: str
     available_firmware_version: str
     auth_required: bool

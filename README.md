@@ -112,6 +112,7 @@ Script prints a discovery summary (including how many discovered devices have au
 Calls `http://<ip>/rpc/Shelly.GetStatus` for a device CSV or single device.
 
 - Handles HTTP Digest auth (`admin` + `--password` / `SHELLY_PWD`)
+- Refreshes live device metadata (`version`, `name`, `auth_enabled`, etc.) from `/shelly`
 - Flattens JSON response keys under `status.*`
 - Writes CSV to `output_csv` if provided, or to **stdout** if omitted
 
@@ -207,7 +208,8 @@ python3 check-for-update.py devices.csv \
 
 ### Runtime behavior notes
 
-- Progress is emitted to stderr as each device completes, e.g. `[12/64] 192.168.1.40 (Kitchen Light): updated (was 2.0.0)`
+- Queries `/shelly` live on each device to read its current running firmware version and name (ignoring any stale `version` value stored in an older input CSV), and re-reads `/shelly` after `--apply-update` completes to report the updated firmware version
+- Progress is emitted to stderr as each device completes, e.g. `[12/64] 192.168.1.40 (Kitchen Light): updated (2.0.1 -> 2.2.0)`
 - Output CSV on stdout always includes headers and rows for any devices that still have updates available
 - Summary counts and any errors are printed to stderr at the end
 
@@ -215,7 +217,7 @@ python3 check-for-update.py devices.csv \
 
 ## 4) wifi-report.py
 
-Calls `http://<ip>/rpc/WiFi.GetConfig` for a device CSV or single device.
+Checks `WiFi.GetConfig` support via `http://<ip>/rpc/Shelly.ListMethods` and calls `http://<ip>/rpc/WiFi.GetConfig` for a device CSV or single device.
 
 Reports the following configuration fields from the payload:
 
@@ -225,7 +227,7 @@ Reports the following configuration fields from the payload:
 - `sta1.enable`
 - `sta1.ssid`
 
-Also includes `ip`, `name`, `auth_required`, and `error` columns.
+Also includes `ip`, `name`, `auth_required`, and `error` columns. Devices without `WiFi.GetConfig` in `Shelly.ListMethods` are marked as `WiFi not supported` and counted separately as unsupported.
 
 ### Usage
 
@@ -261,7 +263,7 @@ python3 wifi-report.py devices.csv \
 
 ## 5) cloud-report.py
 
-Calls both:
+Checks Cloud support via `http://<ip>/rpc/Shelly.ListMethods` and calls both:
 
 - `http://<ip>/rpc/Cloud.GetConfig`
 - `http://<ip>/rpc/Cloud.GetStatus`
@@ -272,7 +274,7 @@ for a device CSV or single device and outputs a CSV report with:
 - `cloud.server`
 - `cloud.connected`
 
-Also includes `ip`, `name`, `auth_required`, and `error` columns.
+Also includes `ip`, `name`, `auth_required`, and `error` columns. Devices without `Cloud.GetConfig` in `Shelly.ListMethods` are marked as `Cloud not supported` and counted separately as unsupported.
 
 Use `--status-enabled-only` to filter output to devices where `Cloud.GetStatus` reports `enabled=true`.
 
@@ -319,12 +321,13 @@ python3 cloud-report.py devices.csv \
 
 Disables Shelly Cloud on a device CSV or single device:
 
-1. Calls `http://<ip>/rpc/Cloud.GetConfig`
-2. If Cloud is enabled, calls `http://<ip>/rpc/Cloud.SetConfig` with `enable=false`
-3. If `Cloud.SetConfig` reports `restart_required=true`, calls `http://<ip>/rpc/Shelly.Reboot` and polls `Sys.GetStatus` with relaxed timeouts until the reboot completes cleanly
-4. Calls `Cloud.GetConfig` again to confirm Cloud is disabled
+1. Calls `http://<ip>/rpc/Shelly.ListMethods` to verify `Cloud.GetConfig` and `Cloud.SetConfig` are supported
+2. Calls `http://<ip>/rpc/Cloud.GetConfig`
+3. If Cloud is enabled, calls `http://<ip>/rpc/Cloud.SetConfig` with `enable=false`
+4. If `Cloud.SetConfig` reports `restart_required=true`, calls `http://<ip>/rpc/Shelly.Reboot` and polls `Sys.GetStatus` with relaxed timeouts until the reboot completes cleanly
+5. Calls `Cloud.GetConfig` again to confirm Cloud is disabled
 
-If a device does not implement the Cloud component and returns `404` / `No handler for Cloud.GetConfig`, the script marks it as unsupported and continues.
+If `Shelly.ListMethods` shows that a device does not implement the Cloud component, the script marks it as `Cloud not supported` and continues without calling `Cloud.*`.
 
 Outputs a CSV report with:
 
@@ -378,7 +381,7 @@ python3 disable-cloud.py devices.csv \
 
 ## 7) matter-report.py
 
-Calls both:
+Checks Matter support via `http://<ip>/rpc/Shelly.ListMethods` and calls:
 
 - `http://<ip>/rpc/Matter.GetConfig`
 - `http://<ip>/rpc/Matter.GetStatus`
@@ -389,7 +392,7 @@ for a device CSV or single device and outputs a CSV report with:
 - `matter.commissionable`
 - `matter.num_fabrics`
 
-Also includes `ip`, `name`, `auth_required`, and `error` columns. Devices that do not implement Matter (`404` / `No handler for Matter.GetConfig`) are marked as `Matter not supported` and counted separately as unsupported.
+Also includes `ip`, `name`, `auth_required`, and `error` columns. Devices without `Matter.GetConfig` in `Shelly.ListMethods` are marked as `Matter not supported` and counted separately as unsupported without provoking `404` errors on `Matter.*`.
 
 Use `--status-enabled-only` to filter output to devices where Matter is enabled.
 
@@ -424,11 +427,12 @@ python3 matter-report.py devices.csv --status-enabled-only > matter-report.csv
 
 Disables Matter on a device CSV or single device:
 
-1. Calls `http://<ip>/rpc/Matter.GetConfig`
-2. If Matter is enabled, calls `http://<ip>/rpc/Matter.SetConfig` with `enable=false`
-3. Calls `Matter.GetConfig` again to confirm the setting changed
+1. Calls `http://<ip>/rpc/Shelly.ListMethods` to verify `Matter.GetConfig` and `Matter.SetConfig` are supported
+2. Calls `http://<ip>/rpc/Matter.GetConfig`
+3. If Matter is enabled, calls `http://<ip>/rpc/Matter.SetConfig` with `enable=false`
+4. Calls `Matter.GetConfig` again to confirm the setting changed
 
-If a device does not implement Matter and returns `404` / `No handler for Matter.GetConfig`, the script marks it as unsupported and continues.
+If `Shelly.ListMethods` shows that a device does not implement Matter, the script marks it as `Matter not supported` and continues without calling `Matter.*`.
 
 Outputs a CSV report with:
 
@@ -631,7 +635,7 @@ python3 update-time-settings.py "Desk Accessories" \
 
 `backup-device.py` operates on a **single** Gen2+ Shelly device specified by IP address or device name/hostname:
 
-1. Queries `/shelly` and `Sys.GetStatus` to identify the device's friendly name, IP address, firmware version, and provisioning state (backup RPCs require provisioning state `complete` or `locked`)
+1. Queries `/shelly`, `Shelly.ListMethods`, and `Sys.GetStatus` to identify the device's friendly name, IP address, firmware version, backup RPC support (`Sys.CreateBackup` / `Sys.DownloadBackup`), and provisioning state (backup RPCs require provisioning state `complete` or `locked`)
 2. Calls `http://<host>/rpc/Sys.CreateBackup` to stage backup creation for the next boot
 3. Calls `http://<host>/rpc/Shelly.Reboot` so the device reboots and writes the backup archive while the filesystem is quiet
 4. Polls `http://<host>/rpc/Sys.GetStatus` with relaxed timeouts until the reboot completes (`restart_required=false`) and the new `backup` metadata is ready
@@ -715,10 +719,11 @@ Restores a backup `.zip` archive (unencrypted or AES-128 encrypted) onto a singl
    - Detects whether the archive is encrypted via both `manifest.json` (`"encrypt": true`) and ZIP entry encryption flags (`flag_bits & 0x1`)
    - Infers the decryption key file path as `<backup_zip>.key` and aborts immediately if a required `.key` file is missing or empty
    - Checks whether the backup archive has device authentication enabled (`passwd256` present) and ensures `--password` or `SHELLY_PWD` is supplied before restoring (and for unencrypted cross-device restores, verifies that the password matches the backup's stored hash)
-2. **Source-to-target compatibility checks**:
+2. **Source-to-target compatibility & capability checks**:
    - Queries `/shelly` on the target device and verifies it is a Gen2+ device
    - Ensures hardware model (`manifest.model == target.model`) and firmware application (`manifest.app_name == target.app`) match
    - Ensures target firmware version is not older than the backup's `fw_ver`
+   - Calls `Shelly.ListMethods` on the target device to confirm `Sys.UploadBackup` and `Sys.RestoreBackup` are supported before starting the upload
 3. **Chunked upload & manifest re-verification**:
    - Uploads the archive in base64-encoded chunks via `POST http://<host>/rpc/Sys.UploadBackup` (restarting cleanly from `offset=0` if a transient network error interrupts upload)
    - Re-verifies compatibility and encryption status against the manifest returned by `Sys.UploadBackup` on the final chunk
