@@ -1122,6 +1122,294 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("did you mean: America/New_York?", bad_rows[0]["error"])
         self.assertIn("Checked 2 device(s): 0 updated, 0 unchanged, 0 unsupported, 2 error(s)", bad_err)
 
+    async def test_ble_report_config_status_scripts_kvs_compliance_and_unsupported(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            path = request.url.path
+            key = request.url.params.get("key")
+
+            if host == "192.168.50.250":
+                # v2.2.0 proxy with KVS is_ble_proxy="1"
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "methods": [
+                                "Shelly.ListMethods",
+                                "BLE.GetConfig",
+                                "BLE.GetStatus",
+                                "Script.List",
+                                "KVS.Get",
+                            ]
+                        },
+                    )
+                if path == "/rpc/BLE.GetConfig":
+                    return httpx.Response(200, json={"rpc": {"enable": False}})
+                if path == "/rpc/BLE.GetStatus":
+                    return httpx.Response(
+                        200,
+                        json={"addr": "b0:81:84:ef:0c:c2,p", "flags": ["scanning"]},
+                    )
+                if path == "/rpc/Script.List":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "scripts": [
+                                {
+                                    "id": 1,
+                                    "name": "aioshelly_ble_integration",
+                                    "enable": False,
+                                    "running": True,
+                                },
+                                {
+                                    "id": 2,
+                                    "name": "mqtt-discovery-self.shelly.js",
+                                    "enable": True,
+                                    "running": True,
+                                },
+                            ]
+                        },
+                    )
+                if path == "/rpc/KVS.Get" and key == "is_ble_proxy":
+                    return httpx.Response(200, json={"etag": "abc", "value": "1"})
+                if path == "/rpc/KVS.Get":
+                    return httpx.Response(
+                        500,
+                        json={"code": -105, "message": f"Argument 'key', value '{key}' not found!"},
+                    )
+
+            if host == "192.168.50.117":
+                # v1.7.6 proxy without KVS key
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "methods": [
+                                "Shelly.ListMethods",
+                                "BLE.GetConfig",
+                                "BLE.GetStatus",
+                                "Script.List",
+                                "KVS.Get",
+                            ]
+                        },
+                    )
+                if path == "/rpc/BLE.GetConfig":
+                    return httpx.Response(
+                        200,
+                        json={"enable": True, "rpc": {"enable": False}, "observer": {"enable": True}},
+                    )
+                if path == "/rpc/BLE.GetStatus":
+                    return httpx.Response(200, json={})
+                if path == "/rpc/Script.List":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "scripts": [
+                                {
+                                    "id": 1,
+                                    "name": "aioshelly_ble_integration",
+                                    "enable": False,
+                                    "running": True,
+                                }
+                            ]
+                        },
+                    )
+                if path == "/rpc/KVS.Get":
+                    return httpx.Response(
+                        500,
+                        json={"code": -105, "message": f"Argument 'key', value '{key}' not found!"},
+                    )
+
+            if host == "192.168.50.120":
+                # v2.2.0 proxy with KVS is_ble_proxy="0" (not 1/true -> non-compliant)
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "methods": [
+                                "Shelly.ListMethods",
+                                "BLE.GetConfig",
+                                "BLE.GetStatus",
+                                "Script.List",
+                                "KVS.Get",
+                            ]
+                        },
+                    )
+                if path == "/rpc/BLE.GetConfig":
+                    return httpx.Response(200, json={"rpc": {"enable": False}})
+                if path == "/rpc/BLE.GetStatus":
+                    return httpx.Response(
+                        200,
+                        json={"addr": "a0:85:e3:bf:4d:7a,p", "flags": ["advertising", "scanning"]},
+                    )
+                if path == "/rpc/Script.List":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "scripts": [
+                                {
+                                    "id": 1,
+                                    "name": "aioshelly_ble_integration",
+                                    "enable": False,
+                                    "running": True,
+                                }
+                            ]
+                        },
+                    )
+                if path == "/rpc/KVS.Get" and key == "is_ble_proxy":
+                    return httpx.Response(200, json={"etag": "def", "value": "0"})
+
+            if host == "192.168.50.121":
+                # v2.2.0 proxy with KVS is_ble_proxy=True (boolean true -> compliant)
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "methods": [
+                                "Shelly.ListMethods",
+                                "BLE.GetConfig",
+                                "BLE.GetStatus",
+                                "Script.List",
+                                "KVS.Get",
+                            ]
+                        },
+                    )
+                if path == "/rpc/BLE.GetConfig":
+                    return httpx.Response(200, json={"rpc": {"enable": False}})
+                if path == "/rpc/BLE.GetStatus":
+                    return httpx.Response(200, json={"addr": "28:37:2f:25:c5:a6,p", "flags": ["scanning"]})
+                if path == "/rpc/Script.List":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "scripts": [
+                                {
+                                    "id": 1,
+                                    "name": "aioshelly_ble_integration",
+                                    "enable": False,
+                                    "running": True,
+                                }
+                            ]
+                        },
+                    )
+                if path == "/rpc/KVS.Get" and key == "is_ble_proxy":
+                    return httpx.Response(200, json={"etag": "ghi", "value": True})
+
+            if host == "192.168.50.34":
+                # Not a BLE proxy (no BLE script)
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "methods": [
+                                "Shelly.ListMethods",
+                                "BLE.GetConfig",
+                                "BLE.GetStatus",
+                                "Script.List",
+                                "KVS.Get",
+                            ]
+                        },
+                    )
+                if path == "/rpc/BLE.GetConfig":
+                    return httpx.Response(200, json={"rpc": {"enable": False}})
+                if path == "/rpc/BLE.GetStatus":
+                    return httpx.Response(200, json={"addr": "b0:81:84:f1:f1:6a,p"})
+                if path == "/rpc/Script.List":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "scripts": [
+                                {
+                                    "id": 1,
+                                    "name": "table_lamp_sync.js",
+                                    "enable": True,
+                                    "running": True,
+                                }
+                            ]
+                        },
+                    )
+                if path == "/rpc/KVS.Get":
+                    return httpx.Response(
+                        500,
+                        json={"code": -105, "message": f"Argument 'key', value '{key}' not found!"},
+                    )
+
+            if host == "192.168.50.99":
+                # BLE unsupported
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(200, json={"methods": ["Shelly.ListMethods", "WiFi.GetConfig"]})
+
+            return httpx.Response(500, text=f"unexpected mock request: {request.url}")
+
+        transport = httpx.MockTransport(handler)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            csv_file.write_text(
+                "ip,generation,version,name\n"
+                "192.168.50.250,Gen3,2.2.0,Dogwood Lights\n"
+                "192.168.50.117,Gen2,1.7.6,Shed Network\n"
+                "192.168.50.120,Gen4,2.2.0,Bedside Lamp\n"
+                "192.168.50.121,Gen3,2.2.0,UPS Network\n"
+                "192.168.50.34,Gen3,2.2.0,Desk Accessories\n"
+                "192.168.50.99,Gen2,1.7.6,No BLE Device\n",
+                encoding="utf-8",
+            )
+
+            # 1) Without --proxy-exception-key: all 4 running proxies are non-compliant
+            out_no_key, err_no_key = await self._run_script_main(
+                "ble-report.py",
+                [str(csv_file)],
+                transport,
+            )
+            rows_no_key = {r["ip"]: r for r in csv.DictReader(io.StringIO(out_no_key))}
+            self.assertEqual(rows_no_key["192.168.50.250"]["ble_proxy.compliant"], "False")
+            self.assertEqual(rows_no_key["192.168.50.117"]["ble_proxy.compliant"], "False")
+            self.assertEqual(rows_no_key["192.168.50.120"]["ble_proxy.compliant"], "False")
+            self.assertEqual(rows_no_key["192.168.50.121"]["ble_proxy.compliant"], "False")
+            self.assertEqual(rows_no_key["192.168.50.34"]["ble_proxy.compliant"], "True")
+            self.assertEqual(rows_no_key["192.168.50.34"]["ble_script.installed"], "False")
+            self.assertEqual(rows_no_key["192.168.50.99"]["error"], "BLE not supported")
+            self.assertIn(
+                "Checked 6 device(s): 5 ok (4 BLE proxy running, 4 non-compliant), 1 unsupported, 0 error(s)",
+                err_no_key,
+            )
+
+            # 2) With --proxy-exception-key is_ble_proxy: .250 ("1") and .121 (True) are compliant;
+            #    .117 (missing key) and .120 ("0") remain non-compliant
+            out_with_key, err_with_key = await self._run_script_main(
+                "ble-report.py",
+                [str(csv_file), "--proxy-exception-key", "is_ble_proxy"],
+                transport,
+            )
+            rows_with_key = {r["ip"]: r for r in csv.DictReader(io.StringIO(out_with_key))}
+            self.assertEqual(rows_with_key["192.168.50.250"]["ble_proxy.compliant"], "True")
+            self.assertEqual(rows_with_key["192.168.50.250"]["ble_proxy.exception_value"], "1")
+            self.assertEqual(rows_with_key["192.168.50.250"]["ble.flags"], "scanning")
+            self.assertEqual(rows_with_key["192.168.50.121"]["ble_proxy.compliant"], "True")
+            self.assertEqual(rows_with_key["192.168.50.121"]["ble_proxy.exception_value"], "True")
+            self.assertEqual(rows_with_key["192.168.50.117"]["ble_proxy.compliant"], "False")
+            self.assertEqual(rows_with_key["192.168.50.117"]["ble.enable"], "True")
+            self.assertEqual(rows_with_key["192.168.50.117"]["ble.observer.enable"], "True")
+            self.assertEqual(rows_with_key["192.168.50.117"]["error"], "")
+            self.assertEqual(rows_with_key["192.168.50.120"]["ble_proxy.compliant"], "False")
+            self.assertEqual(rows_with_key["192.168.50.120"]["ble_proxy.exception_value"], "0")
+            self.assertEqual(rows_with_key["192.168.50.120"]["ble.flags"], "advertising,scanning")
+            self.assertIn(
+                "Checked 6 device(s): 5 ok (4 BLE proxy running, 2 non-compliant), 1 unsupported, 0 error(s)",
+                err_with_key,
+            )
+
+            # 3) With --non-compliant-only: only the 2 non-compliant rows are written
+            out_filtered, err_filtered = await self._run_script_main(
+                "ble-report.py",
+                [str(csv_file), "--proxy-exception-key", "is_ble_proxy", "--non-compliant-only"],
+                transport,
+            )
+            filtered_rows = list(csv.DictReader(io.StringIO(out_filtered)))
+            self.assertEqual([r["ip"] for r in filtered_rows], ["192.168.50.117", "192.168.50.120"])
+            self.assertIn("wrote 2 non-compliant row(s)", err_filtered)
+
 
 if __name__ == "__main__":
     unittest.main()
