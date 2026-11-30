@@ -1410,6 +1410,106 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r["ip"] for r in filtered_rows], ["192.168.50.117", "192.168.50.120"])
             self.assertIn("wrote 2 non-compliant row(s)", err_filtered)
 
+    async def test_mqtt_report_config_status_filter_and_unsupported(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            path = request.url.path
+
+            if host == "192.168.50.250":
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={"methods": ["Shelly.ListMethods", "MQTT.GetConfig", "MQTT.GetStatus"]},
+                    )
+                if path == "/rpc/MQTT.GetConfig":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "enable": True,
+                            "server": "192.168.50.113:1883",
+                            "client_id": "dogwood-lights",
+                            "user": "mqtt_user",
+                            "ssl_ca": None,
+                            "topic_prefix": "dogwood-lights",
+                            "rpc_ntf": False,
+                            "status_ntf": True,
+                            "use_client_cert": False,
+                            "enable_rpc": True,
+                            "enable_control": True,
+                        },
+                    )
+                if path == "/rpc/MQTT.GetStatus":
+                    return httpx.Response(200, json={"connected": True})
+
+            if host == "192.168.50.34":
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(
+                        200,
+                        json={"methods": ["Shelly.ListMethods", "MQTT.GetConfig", "MQTT.GetStatus"]},
+                    )
+                if path == "/rpc/MQTT.GetConfig":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "enable": False,
+                            "server": None,
+                            "client_id": None,
+                            "user": None,
+                            "ssl_ca": "ca.pem",
+                            "topic_prefix": None,
+                            "rpc_ntf": True,
+                            "status_ntf": False,
+                            "use_client_cert": False,
+                            "enable_rpc": True,
+                            "enable_control": False,
+                        },
+                    )
+                if path == "/rpc/MQTT.GetStatus":
+                    return httpx.Response(200, json={"connected": False})
+
+            if host == "192.168.50.99":
+                if path == "/rpc/Shelly.ListMethods":
+                    return httpx.Response(200, json={"methods": ["Shelly.ListMethods", "WiFi.GetConfig"]})
+
+            return httpx.Response(500, text=f"unexpected mock request: {request.url}")
+
+        transport = httpx.MockTransport(handler)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            csv_file.write_text(
+                "ip,generation,version,name\n"
+                "192.168.50.250,Gen3,2.2.0,Dogwood Lights\n"
+                "192.168.50.34,Gen3,2.2.0,Desk Accessories\n"
+                "192.168.50.99,Gen2,1.7.6,No MQTT Device\n",
+                encoding="utf-8",
+            )
+
+            stdout, stderr = await self._run_script_main("mqtt-report.py", [str(csv_file)], transport)
+            rows = {r["ip"]: r for r in csv.DictReader(io.StringIO(stdout))}
+            self.assertEqual(rows["192.168.50.250"]["mqtt.enable"], "True")
+            self.assertEqual(rows["192.168.50.250"]["mqtt.connected"], "True")
+            self.assertEqual(rows["192.168.50.250"]["mqtt.server"], "192.168.50.113:1883")
+            self.assertEqual(rows["192.168.50.250"]["mqtt.ssl_ca"], "")
+            self.assertEqual(rows["192.168.50.250"]["mqtt.enable_rpc"], "True")
+            self.assertEqual(rows["192.168.50.34"]["mqtt.enable"], "False")
+            self.assertEqual(rows["192.168.50.34"]["mqtt.connected"], "False")
+            self.assertEqual(rows["192.168.50.34"]["mqtt.ssl_ca"], "ca.pem")
+            self.assertEqual(rows["192.168.50.99"]["error"], "MQTT not supported")
+            self.assertIn(
+                "Checked 3 device(s): 2 ok (1 mqtt enabled, 1 connected), 1 unsupported, 0 error(s)",
+                stderr,
+            )
+
+            stdout_filtered, stderr_filtered = await self._run_script_main(
+                "mqtt-report.py",
+                [str(csv_file), "--status-disabled-only"],
+                transport,
+            )
+            filtered_rows = list(csv.DictReader(io.StringIO(stdout_filtered)))
+            self.assertEqual([r["ip"] for r in filtered_rows], ["192.168.50.34"])
+            self.assertIn("wrote 1 disabled row(s)", stderr_filtered)
+
 
 if __name__ == "__main__":
     unittest.main()
