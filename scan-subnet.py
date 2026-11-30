@@ -30,7 +30,6 @@ def _looks_like_cidr_or_ip_attempt(value: str) -> bool:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        usage="%(prog)s [-h] [--timeout TIMEOUT] [--connect-timeout CONNECT_TIMEOUT] [--read-timeout READ_TIMEOUT] [-v] [subnet] [output_csv]",
         description=(
             f"Discover Shelly devices by probing {SHELLY_DISCOVERY_PATH} across an IPv4/IPv6 subnet "
             "and write inventory CSV to a file or stdout."
@@ -39,8 +38,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "arg1",
         nargs="?",
-        metavar="subnet_or_output_csv",
-        help=f"Subnet in CIDR notation (default: {DEFAULT_SUBNET}) or output CSV path",
+        metavar="subnet",
+        help=(
+            f"Subnet in CIDR notation (default: {DEFAULT_SUBNET}); if only one argument "
+            "is given and it is not a subnet, it is treated as output_csv"
+        ),
     )
     p.add_argument(
         "arg2",

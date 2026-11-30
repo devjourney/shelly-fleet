@@ -456,6 +456,82 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[verbose] Discovered 192.168.50.63 (Kettle): Gen4 S4SW-001P16EU", stderr32)
         self.assertIn("Discovered 1 Shelly device(s) on 192.168.50.63/32 (1 with auth disabled)", stderr32)
 
+    def test_scan_mdns_parse_args_browse_time(self) -> None:
+        scan = load_script_module("scan-mdns.py")
+
+        a_default = scan.parse_args([])
+        self.assertIsNone(a_default.output_csv)
+        self.assertEqual(a_default.browse_time, 5.0)
+
+        a_custom = scan.parse_args(["out.csv", "--browse-time", "1.25", "-v"])
+        self.assertEqual(a_custom.output_csv, "out.csv")
+        self.assertEqual(a_custom.browse_time, 1.25)
+        self.assertTrue(a_custom.verbose)
+
+        for bad in ("0", "-1", "abc"):
+            with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as cm:
+                scan.parse_args(["--browse-time", bad])
+            self.assertEqual(cm.exception.code, 2)
+
+    async def test_scan_mdns_dedupes_hosts_probes_shelly_and_reports_errors(self) -> None:
+        scan = load_script_module("scan-mdns.py")
+        transport = self._mock_transport()
+
+        hosts = {
+            "192.168.50.63": scan.MdnsHost(
+                ip="192.168.50.63",
+                port=80,
+                instances=["shelly1pmg4-7c2c6778b920", "Kettle"],
+                hostnames=["Kettle.local"],
+            ),
+            "192.168.50.34": scan.MdnsHost(
+                ip="192.168.50.34",
+                port=80,
+                instances=["Desk Accessories", "shelly2pmg3-b08184f1f168"],
+            ),
+            "192.168.50.99": scan.MdnsHost(ip="192.168.50.99", port=80, instances=["shellyplus2pm-xyz", "Garage Plug"]),
+        }
+        fake_browse = mock.AsyncMock(return_value=(hosts, ["Ghost Device"]))
+
+        orig_async_client = httpx.AsyncClient
+
+        def patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+            kwargs["transport"] = transport
+            return orig_async_client(*args, **kwargs)
+
+        stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(scan, "browse_shelly_services", fake_browse),
+            mock.patch("sys.argv", ["scan-mdns.py", "--browse-time", "0.5", "-v"]),
+            mock.patch("httpx.AsyncClient", side_effect=patched_client),
+            mock.patch("sys.stdout", stdout_buf),
+            mock.patch("sys.stderr", stderr_buf),
+        ):
+            await scan.main()
+
+        fake_browse.assert_awaited_once()
+        self.assertEqual(fake_browse.await_args.args[0], 0.5)
+
+        rows = list(csv.DictReader(io.StringIO(stdout_buf.getvalue())))
+        self.assertEqual([r["ip"] for r in rows], ["192.168.50.34", "192.168.50.63"])
+        self.assertEqual(rows[1]["name"], "Kettle")
+        self.assertEqual(rows[1]["generation"], "Gen4")
+
+        stderr = stderr_buf.getvalue()
+        self.assertIn("[verbose] Discovered 192.168.50.63 (Kettle): Gen4 S4SW-001P16EU", stderr)
+        self.assertIn("Discovered 2 Shelly device(s) via mDNS", stderr)
+        self.assertIn("2 error(s)", stderr)
+        self.assertIn("  192.168.50.99 (Garage Plug): /shelly: HTTP 500", stderr)
+        self.assertIn("  (missing ip) (Ghost Device): mDNS service instance did not resolve", stderr)
+
+    def test_decode_txt_and_instance_label(self) -> None:
+        scan = load_script_module("scan-mdns.py")
+        self.assertEqual(
+            scan._decode_txt({b"gen": b"4", b"app": b"S1PMG4", b"flag": None}),
+            {"gen": "4", "app": "S1PMG4", "flag": ""},
+        )
+        self.assertEqual(scan._instance_label("Kitchen South LEDs._shelly._tcp.local."), "Kitchen South LEDs")
+
     async def test_missing_csv_exits_nonzero_with_clear_error(self) -> None:
         transport = self._mock_transport()
         for script in (
