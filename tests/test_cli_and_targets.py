@@ -1586,6 +1586,59 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r["ip"] for r in filtered_rows], ["192.168.50.34"])
             self.assertIn("wrote 1 disabled row(s)", stderr_filtered)
 
+    async def test_survey_methods_counts_methods_across_fleet(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            path = request.url.path
+            if path == "/rpc/Shelly.ListMethods":
+                if host == "192.168.50.1":
+                    return httpx.Response(
+                        200, json={"methods": ["Shelly.ListMethods", "MQTT.GetConfig", "Switch.Set"]}
+                    )
+                if host == "192.168.50.2":
+                    return httpx.Response(200, json={"methods": ["Shelly.ListMethods", "MQTT.GetConfig"]})
+                if host == "192.168.50.3":
+                    return httpx.Response(401)
+            return httpx.Response(500, text=f"unexpected mock request: {request.url}")
+
+        transport = httpx.MockTransport(handler)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            csv_file.write_text(
+                "ip,generation,version,name\n"
+                "192.168.50.1,Gen3,2.2.0,One\n"
+                "192.168.50.2,Gen2,1.7.6,Two\n"
+                "192.168.50.3,Gen3,2.2.0,Locked\n"
+                "192.168.50.4,Gen1,1.14.0,Old\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict("os.environ", {}, clear=False) as env:
+                env.pop("SHELLY_PWD", None)
+                stdout, stderr = await self._run_script_main("survey-methods.py", [str(csv_file)], transport)
+            rows = list(csv.DictReader(io.StringIO(stdout)))
+            self.assertEqual(
+                rows,
+                [
+                    {"MethodName": "MQTT.GetConfig", "InstanceCount": "2"},
+                    {"MethodName": "Shelly.ListMethods", "InstanceCount": "2"},
+                    {"MethodName": "Switch.Set", "InstanceCount": "1"},
+                ],
+            )
+            self.assertIn(
+                "Checked 4 device(s): 2 ok, 1 unsupported, 1 error(s); 3 distinct method(s)", stderr
+            )
+            self.assertIn("192.168.50.3 (Locked)", stderr)
+
+            out_file = Path(tmpdir) / "methods.csv"
+            stdout_file, stderr_file = await self._run_script_main(
+                "survey-methods.py", [str(csv_file), str(out_file)], transport
+            )
+            self.assertEqual(stdout_file, "")
+            self.assertIn(f"wrote {out_file}", stderr_file)
+            self.assertEqual(len(list(csv.DictReader(out_file.open()))), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
