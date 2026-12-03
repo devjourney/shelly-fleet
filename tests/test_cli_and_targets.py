@@ -1639,6 +1639,98 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"wrote {out_file}", stderr_file)
             self.assertEqual(len(list(csv.DictReader(out_file.open()))), 3)
 
+    async def test_devices_by_methods_report_live_cache_and_file_output(self) -> None:
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            path = request.url.path
+            calls.append(f"{host}{path}")
+            if path == "/rpc/Shelly.ListMethods":
+                if host == "192.168.50.1":
+                    return httpx.Response(
+                        200,
+                        json={"methods": ["Shelly.ListMethods", "Switch.Set", "BLE.GetStatus"]},
+                    )
+                if host == "192.168.50.2":
+                    return httpx.Response(
+                        200,
+                        json={"methods": ["Shelly.ListMethods", "BLE.GetStatus"]},
+                    )
+                if host == "192.168.50.3":
+                    return httpx.Response(401)
+            return httpx.Response(500, text=f"unexpected mock request: {request.url}")
+
+        transport = httpx.MockTransport(handler)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_file = Path(tmpdir) / "devices.csv"
+            csv_file.write_text(
+                "ip,generation,model_or_type,app,id_or_mac,version,auth_enabled,name\n"
+                "192.168.50.1,Gen3,S3SW-001P16EU,S1PMG3,shelly1,2.2.0,True,Desk\n"
+                "192.168.50.2,Gen2,SNSW-001X16EU,Plus1,shelly2,1.7.6,False,Lamp\n"
+                "192.168.50.3,Gen3,S3SW-001P16EU,S1PMG3,shelly3,2.2.0,True,Locked\n"
+                "192.168.50.4,Gen1,SHSW-1,,shelly4,1.14.0,False,Old\n",
+                encoding="utf-8",
+            )
+            cache_file = Path(tmpdir) / "methods_cache.json"
+
+            # First run populates cache and matches case-insensitively
+            with mock.patch.dict("os.environ", {}, clear=False) as env:
+                env.pop("SHELLY_PWD", None)
+                stdout, stderr = await self._run_script_main(
+                    "devices-by-methods-report.py",
+                    [str(csv_file), "ble.getstatus", "--cache", str(cache_file)],
+                    transport,
+                )
+            rows = list(csv.DictReader(io.StringIO(stdout)))
+            self.assertEqual([r["ip"] for r in rows], ["192.168.50.1", "192.168.50.2"])
+            self.assertEqual([r["name"] for r in rows], ["Desk", "Lamp"])
+            self.assertIn(
+                "Checked 4 device(s) for 'ble.getstatus': 2 matched, 0 not matched, "
+                "1 unsupported, 1 error(s), 0 cached",
+                stderr,
+            )
+            self.assertIn("192.168.50.3 (Locked)", stderr)
+            self.assertTrue(cache_file.exists())
+
+            # Second run for a different method uses cache for 192.168.50.1, .2, and .4
+            calls.clear()
+            out_file = Path(tmpdir) / "switches.csv"
+            with mock.patch.dict("os.environ", {}, clear=False) as env:
+                env.pop("SHELLY_PWD", None)
+                stdout2, stderr2 = await self._run_script_main(
+                    "devices-by-methods-report.py",
+                    [str(csv_file), "Switch.Set", str(out_file), "--cache", str(cache_file)],
+                    transport,
+                )
+            self.assertEqual(stdout2, "")
+            # Only the previously errored device (192.168.50.3) should be queried live
+            self.assertEqual(calls, ["192.168.50.3/rpc/Shelly.ListMethods"])
+            self.assertIn("1 matched, 1 not matched, 1 unsupported, 1 error(s), 3 cached", stderr2)
+            self.assertIn(f"wrote {out_file}", stderr2)
+            with out_file.open(encoding="utf-8") as f:
+                file_rows = list(csv.DictReader(f))
+            self.assertEqual([r["ip"] for r in file_rows], ["192.168.50.1"])
+
+            # --refresh-cache forces live queries even for cached devices
+            calls.clear()
+            with mock.patch.dict("os.environ", {}, clear=False) as env:
+                env.pop("SHELLY_PWD", None)
+                await self._run_script_main(
+                    "devices-by-methods-report.py",
+                    [str(csv_file), "Switch.Set", "--cache", str(cache_file), "--refresh-cache"],
+                    transport,
+                )
+            self.assertEqual(
+                sorted(calls),
+                [
+                    "192.168.50.1/rpc/Shelly.ListMethods",
+                    "192.168.50.2/rpc/Shelly.ListMethods",
+                    "192.168.50.3/rpc/Shelly.ListMethods",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
