@@ -136,11 +136,18 @@ def _encode_name_for_filename(name_value: str) -> str:
     return cleaned or "unnamed"
 
 
-def build_backup_filename(ip_address: str, friendly_name: str, *, now: datetime | None = None) -> str:
+def build_backup_filename(
+    ip_address: str,
+    friendly_name: str,
+    firmware_version: str,
+    *,
+    now: datetime | None = None,
+) -> str:
     ts = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
     ip_part = _encode_ip_for_filename(ip_address)
     name_part = _encode_name_for_filename(friendly_name)
-    return f"{ts}_{ip_part}_{name_part}.zip"
+    firmware_part = firmware_version.strip().replace(".", "-") or "unknown-firmware"
+    return f"{ts}_{ip_part}_{name_part}_{firmware_part}.zip"
 
 
 async def _resolve_device_ip(
@@ -584,7 +591,7 @@ async def backup_device(args: argparse.Namespace) -> Path:
     if not zipfile.is_zipfile(io.BytesIO(archive_bytes)):
         raise BackupError("Downloaded backup data is not a valid ZIP archive")
 
-    filename = build_backup_filename(device_ip, friendly_name)
+    filename = build_backup_filename(device_ip, friendly_name, version)
     backup_path = output_dir / filename
     backup_path.write_bytes(archive_bytes)
 

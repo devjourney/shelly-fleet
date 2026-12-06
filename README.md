@@ -736,13 +736,13 @@ python3 update-time-settings.py "Desk Accessories" \
 Saved files always follow the naming scheme:
 
 ```text
-<YYYYMMDD-HHMMSS>_<ip-with-dashes>_<friendly_name_with_underscores>.zip
+<YYYYMMDD-HHMMSS>_<ip-with-dashes>_<friendly_name_with_underscores>_<firmware-version-with-dashes>.zip
 ```
 
 For example:
 
 ```text
-20261128-083000_192-168-1-50_Living_Room_Plug.zip
+20261128-083000_192-168-1-50_Living_Room_Plug_1-7-1.zip
 ```
 
 If `--encrypt` is specified, `Sys.CreateBackup?encrypt=true` is used and the generated AES-128 decryption key is written alongside the archive as `<backup_filename>.key` (permissions `0600`).

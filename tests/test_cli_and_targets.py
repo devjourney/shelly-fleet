@@ -666,7 +666,7 @@ class ScriptIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             saved_zip = Path(b_stdout.strip())
             self.assertTrue(saved_zip.is_file())
-            self.assertIn("192-168-50-34_Desk_Accessories.zip", saved_zip.name)
+            self.assertIn("192-168-50-34_Desk_Accessories_2-0-1.zip", saved_zip.name)
             self.assertIn("[verbose] Resolved target 'Desk Accessories' -> 192.168.50.34 (via hostname 'Desk-Accessories')", b_stderr)
             self.assertIn("Identified device 192.168.50.34 (Desk Accessories) (fw=2.0.1)", b_stderr)
 
